@@ -1,0 +1,217 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const {
+  fake,
+  Http,
+  Account,
+  Drive,
+  uuid,
+  validateRoot,
+  trusted,
+  vaultName,
+  vaultOptions,
+} = require("./fake.cjs");
+const noop = () => {};
+const credentials = {
+  key: "fake-key",
+  secret: "fake-secret",
+  root: "/apps/测试",
+};
+async function setup(api = fake()) {
+  const http = new Http(api.send, noop);
+  const storage = {
+    value: "",
+    getSecret() {
+      return this.value;
+    },
+    setSecret(k, v) {
+      this.value = v;
+    },
+  };
+  const acc = new Account(storage, http, uuid());
+  const p = await acc.begin(credentials);
+  await acc.finish(credentials, p);
+  const session = await acc.connect();
+  const drive = new Drive(http, session);
+  return { acc, api, drive, session, http, storage };
+}
+test("device flow, refresh on expiry, disconnect clears only plugin key", async () => {
+  const { storage, api, acc } = await setup();
+  const id = acc.load().id;
+  storage.value = JSON.stringify({ ...acc.load(), expires: 0 });
+  assert.equal((await acc.connect()).id, id);
+  assert(api.calls.some((c) => c.url.includes("grant_type=refresh_token")));
+  acc.clear();
+  assert.equal(acc.load(), undefined);
+  await assert.rejects(acc.connect());
+});
+test("remote identity works without entering old backup storage", async () => {
+  const { api, session, http, drive } = await setup();
+  assert.deepEqual(await drive.sources(), []);
+  await drive.initialize("test vault");
+  const root = api.root + "/vaults/" + drive.id + "/system/v1/versions";
+  assert(!api.nodes.has(root));
+  api.add(root);
+  api.add(root + "/bvs-backup-v1");
+  const before = api.calls.length;
+  const other = new Drive(http, { ...session, id: uuid() });
+  assert.deepEqual(await other.sources(), [drive.id]);
+  assert.equal(await other.identity(drive.id), "test vault");
+  await other.channel(drive.id);
+  assert.equal(other.history, undefined);
+  assert.equal(other.open, undefined);
+  for (const c of api.calls.slice(before))
+    assert.doesNotMatch(
+      decodeURIComponent(c.url),
+      /versions|method=(?:create|precreate|upload)/,
+    );
+  for (const node of api.nodes.values())
+    if (node.data)
+      assert.doesNotMatch(
+        new TextDecoder().decode(node.data),
+        /fake-secret|fake-access|fake-key|refresh_token/,
+      );
+});
+test("name picker handles same names, Unicode, duplicate prefixes and invalid input", () => {
+  for (const bad of [" ", "abc\nxyz", "x\u202e", "a".repeat(81)])
+    assert.throws(() => vaultName(bad));
+  assert.equal(vaultName("  项目 e\u0301  "), "项目 é");
+  const first = uuid(),
+    second =
+      first.slice(0, 9) + (first[9] === "a" ? "b" : "a") + first.slice(10);
+  const opts = vaultOptions([
+    { id: first, name: "笔记" },
+    { id: second, name: "笔记" },
+    { id: uuid(), name: "资料" },
+  ]);
+  assert.notEqual(opts[0][1], opts[1][1]);
+  assert.equal(opts[2][1], "资料");
+  const split = vaultOptions([{ id: first, name: "笔记" }], [first, second]);
+  assert.equal(split[0][1], opts[0][1]);
+});
+test("display name changes propagate without overwriting identity, content or re-binding", async () => {
+  const { api, session, http, drive } = await setup();
+  const id = drive.id,
+    other = new Drive(http, { ...session, id: uuid() });
+  await drive.initialize("个人");
+  const channel = await drive.channel(id, true);
+  const before = new Map(api.nodes);
+  assert.equal(channel.name, "个人");
+  await other.rename(id, "个人", " 工作 ");
+  assert.equal((await drive.channel(id)).name, "工作");
+  const writes = api.uploads.length;
+  await other.rename(id, "个人", "工作");
+  await assert.rejects(drive.rename(id, "个人", "错名"), /其他设备/);
+  await assert.rejects(drive.initialize("重建"), /加入远程库/);
+  assert.equal(api.uploads.length, writes);
+  await drive.rename(id, "工作", "家用");
+  assert.equal(await other.identity(id), "家用");
+  assert.equal(api.nodes.size, before.size + 1);
+  for (const [p, entry] of before) assert.equal(api.nodes.get(p), entry);
+  const alias = api.nodes.get(
+    api.root + "/vaults/" + id + "/system/v1/display-name.json",
+  );
+  const bad = new TextEncoder().encode(
+    JSON.stringify({ format: "bvs-display-1", id: uuid(), name: "假名" }),
+  );
+  alias.data = bad.buffer;
+  alias.size = bad.byteLength;
+  await assert.rejects(other.rename(id, "家用", "新名"), /不匹配/);
+  assert.equal(api.uploads.length, writes + 1);
+});
+test("lost rename response: verify remote state before retry, no duplicate writes", async () => {
+  const { api, session, drive } = await setup();
+  await drive.initialize("A");
+  const interrupted = new Drive(
+    new Http(async (req) => {
+      const result = await api.send(req);
+      if (req.url.includes("method=create")) throw Error("disconnected");
+      return result;
+    }, noop),
+    session,
+  );
+  await assert.rejects(interrupted.rename(drive.id, "A", "B"), /网络/);
+  const n = api.uploads.length;
+  assert.equal(await drive.rename(drive.id, "A", "B"), "B");
+  assert.equal(api.uploads.length, n);
+});
+test("rejects unsafe remote roots, links and remote object names", async () => {
+  for (const p of [
+    "/",
+    "/apps",
+    "/apps/../x",
+    "/apps/..",
+    "/apps/%2e",
+    "/apps/a/b",
+    "/apps/ x",
+    "/apps/a\\b",
+  ])
+    assert.throws(() => validateRoot(p));
+  for (const url of [
+    "file:///x",
+    "http://pan.baidu.com",
+    "https://notbaidu.com",
+    "https://pan.baidu.com@evil.com",
+    "https://a.baidu.com:9000",
+  ])
+    assert.throws(() => trusted(url));
+  const { drive } = await setup();
+  await assert.rejects(drive.identity("../"));
+  await assert.rejects(drive.channel("../../../"));
+});
+test("pagination, repeated result defense and upload integrity", async () => {
+  const { api, drive } = await setup();
+  api.add(api.root + "/vaults");
+  for (let n = 0; n < 104; n++) api.add(api.root + "/vaults/" + uuid());
+  assert.equal((await drive.sources()).length, 104);
+  assert(api.calls.some((c) => c.url.includes("start=100")));
+  api.badMD5 = true;
+  await assert.rejects(drive.initialize("demo"), /分片校验/);
+  assert(![...api.nodes.keys()].some((k) => k.endsWith("vault.json")));
+  api.badMD5 = false;
+  await drive.initialize("demo");
+  assert([...api.nodes.keys()].some((k) => k.endsWith("vault.json")));
+  const http = new Http(
+    async () => ({
+      status: 200,
+      json: {
+        list: Array(100).fill({
+          path: "/apps/t/vaults/a",
+          server_filename: "a",
+          isdir: 1,
+        }),
+      },
+    }),
+    noop,
+  );
+  await assert.rejects(
+    new Drive(http, { root: "/apps/t", id: uuid() }).sources(),
+    /目录内容/,
+  );
+});
+test("errors, cancellation and API codes do not expose secrets", async () => {
+  for (const errno of [-6, -8, -10, 111, 31034, 31190]) {
+    const http = new Http(
+      async () => ({ status: 200, json: { errno, msg: "secret" } }),
+      noop,
+    );
+    await assert.rejects(
+      http.call("https://pan.baidu.com", { secret: "key" }),
+      (e) => e.code === errno && !e.message.includes("secret"),
+    );
+  }
+  const http = new Http(async () => {
+    throw Error("secret");
+  }, noop);
+  await assert.rejects(
+    http.call("https://pan.baidu.com", {}),
+    (e) => !e.message.includes("secret"),
+  );
+  const stopped = new Http(
+    async () => assert.fail(),
+    () => {
+      throw Error("cancel");
+    },
+  );
+  await assert.rejects(stopped.call("https://pan.baidu.com", {}), /cancel/);
+});

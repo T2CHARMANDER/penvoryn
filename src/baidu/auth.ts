@@ -1,0 +1,365 @@
+import type {
+  RequestUrlParam,
+  RequestUrlResponse,
+  SecretStorage,
+} from "obsidian";
+import { ensure, Failure, uuid, validId } from "../core";
+
+export type Request = (
+  p: RequestUrlParam,
+) => Promise<Pick<RequestUrlResponse, "arrayBuffer" | "status" | "json">>;
+type Params = Record<string, string>;
+export function trusted(link: unknown) {
+  ensure(typeof link === "string", "百度没有返回链接。");
+  let url: URL;
+  try {
+    url = new URL(link);
+  } catch {
+    throw new Failure("百度链接无效。");
+  }
+  ensure(
+    url.protocol === "https:" &&
+      !url.username &&
+      !url.password &&
+      !url.port &&
+      /(^|\.)baidu\.com$/i.test(url.hostname),
+    "拒绝使用不受信任的百度链接。",
+  );
+  return url;
+}
+export function validateRoot(path: string) {
+  ensure(
+    /^\/apps\/[^/\\\x00-\x1f\x7f?#%:]{1,100}$/.test(path) &&
+      path.slice(6).trim() === path.slice(6) &&
+      !/^\.{1,2}$/.test(path.slice(6)) &&
+      path === path.normalize("NFC"),
+    "请填写实际分配的应用目录，格式为 /apps/应用目录名。",
+  );
+  return path;
+}
+export class ApiError extends Failure {
+  constructor(readonly code: number) {
+    const hints: Record<number, string> = {
+      [-6]: "登录失效，请断开后重新授权。",
+      [-7]: "应用目录或权限不正确。",
+      [-8]: "目标已存在，未覆盖。",
+      [-9]: "目录或文件不存在，请核对应用目录或刷新列表。",
+      [-10]: "空间不足，请检查百度网盘。",
+      111: "百度返回异常，请核对授权，稍后重试。",
+      31034: "请求过于频繁，请稍后再试。",
+      31190: "网盘空间不足。",
+      110: "授权无效，请重新连接。",
+      429: "请求过于频繁，请稍后再试。",
+    };
+    super(
+      "百度错误 " +
+        code +
+        "。" +
+        (hints[code] ?? "请检查网络、授权和应用目录。"),
+    );
+  }
+}
+export class AuthorizationFailure extends Failure {}
+export class ReadFailure extends Failure {}
+export class ReadResponseError extends ReadFailure {}
+export class ReadsBusy extends ReadFailure {
+  constructor() {
+    super(
+      "已有 3 个网盘读取请求仍未返回。请检查网络，等待请求结束后重试；若持续无响应，请保存笔记并重启 Obsidian。",
+    );
+  }
+}
+// Track the native promise, not the shorter timeout/dialog lifetime.
+export class ReadSlots {
+  private pending = 0;
+  async start(send: () => ReturnType<Request>) {
+    if (this.pending >= 3) throw new ReadsBusy();
+    this.pending++;
+    try {
+      return await send();
+    } finally {
+      this.pending--;
+    }
+  }
+}
+export class ReadTimeout extends ReadFailure {
+  constructor() {
+    super("读取网盘超时，已停止本轮同步。请检查网络，保持前台等待下次检查。");
+  }
+}
+export class Http {
+  constructor(
+    private send: Request,
+    readonly guard: () => void,
+    private waitForRead?: (request: ReturnType<Request>) => ReturnType<Request>,
+    private slots?: ReadSlots,
+    private beforeRequest?: () => void,
+  ) {}
+  // Only direct file downloads and explicitly identified queries may detach.
+  // OAuth can rotate credentials even on GET. Never detach a write.
+  async download(url: URL) {
+    const result = await this.raw(url, undefined, undefined, true);
+    this.guard();
+    return result;
+  }
+  private async raw(
+    url: URL,
+    body?: string | ArrayBuffer,
+    contentType?: string,
+    readOnly = false,
+  ) {
+    this.guard();
+    // A network policy gates dispatch, not storing a rotated OAuth token
+    // returned by an already dispatched refresh.
+    this.beforeRequest?.();
+    let res;
+    try {
+      const send = () =>
+        this.send({
+          url: url.href,
+          method: body === undefined ? "GET" : "POST",
+          headers: { "User-Agent": "pan.baidu.com" },
+          body,
+          contentType,
+          throw: false,
+        });
+      const request =
+        readOnly && body === undefined && this.slots
+          ? this.slots.start(send)
+          : send();
+      res = await (readOnly && body === undefined && this.waitForRead
+        ? this.waitForRead(request)
+        : request);
+    } catch (error) {
+      if (error instanceof ReadTimeout || error instanceof ReadsBusy)
+        throw error;
+      if (readOnly && body === undefined)
+        throw new ReadFailure("网络请求未完成，读取网盘失败。请检查网络连接。");
+      throw new Failure(
+        "网络请求未完成。请检查连接；如已上传，请重新查看同步差异核对结果。",
+      );
+    }
+    if (res.status === 429) throw new ApiError(429);
+    // Preserve rate limits received during a foreground transition. Never
+    // apply any successful response until the normal guard has passed.
+    if (!readOnly || body !== undefined) this.guard();
+    if (
+      readOnly &&
+      body === undefined &&
+      [408, 502, 503, 504].includes(res.status)
+    )
+      throw new ReadResponseError("网盘暂时无法读取，请稍后再试。");
+    return res;
+  }
+  async call(
+    base: string,
+    params: Params,
+    body?: string | ArrayBuffer,
+    contentType?: string,
+  ) {
+    const url = trusted(base);
+    for (const [key, val] of Object.entries(params))
+      url.searchParams.set(key, val);
+    const query =
+      url.origin === "https://pan.baidu.com" &&
+      ((url.pathname === "/rest/2.0/xpan/nas" && params.method === "uinfo") ||
+        (url.pathname === "/api/quota" && body === undefined) ||
+        (url.pathname === "/rest/2.0/xpan/file" && params.method === "list") ||
+        (url.pathname === "/rest/2.0/xpan/multimedia" &&
+          params.method === "filemetas"));
+    const response = await this.raw(url, body, contentType, query);
+    let data;
+    try {
+      data = response.json;
+    } catch {
+      throw new Failure("百度响应异常，请检查网络后重试。");
+    }
+    ensure(data && typeof data === "object", "百度响应异常。");
+    if (data.error) {
+      const messages: Params = {
+        authorization_pending: "请在百度页面完成授权后再检查。",
+        slow_down: "检查过快，请稍后再试。",
+        expired_token: "授权码过期，请重新连接。",
+        access_denied: "授权被拒绝，请重新连接。",
+        invalid_client: "请核对 App Key 与 App Secret。",
+        invalid_grant: "授权已过期，请重新连接。",
+      };
+      if (
+        ["invalid_grant", "invalid_client", "access_denied"].includes(
+          data.error,
+        )
+      )
+        throw new AuthorizationFailure(messages[data.error]!);
+      throw new Failure(
+        Object.hasOwnProperty.call(messages, data.error)
+          ? messages[data.error]
+          : "百度授权失败，请检查应用凭证或重新连接。",
+      );
+    }
+    for (const code of [data.errno, data.error_code]) {
+      if (code != null && code !== 0) {
+        ensure(Number.isSafeInteger(code));
+        throw new ApiError(code);
+      }
+    }
+    if (response.status < 200 || response.status >= 300)
+      throw new ApiError(response.status);
+    if (query && body === undefined) this.guard();
+    return data;
+  }
+}
+export type Config = { key: string; secret: string; root: string };
+type Session = Config & {
+  access: string;
+  refresh: string;
+  expires: number;
+  id: string;
+  owner: string;
+};
+const storageKey = "baidu-vault-sync-private-v1";
+const oauth = "https://openapi.baidu.com/oauth/2.0/";
+const nonempty = (x: unknown): x is string =>
+  typeof x === "string" && x.trim().length > 0;
+function config(c: Config) {
+  ensure(
+    nonempty(c?.key) && nonempty(c.secret),
+    "请填写 App Key 和 App Secret。",
+  );
+  validateRoot(c.root);
+}
+function tokens(data: Record<string, unknown>) {
+  ensure(
+    nonempty(data.access_token) &&
+      nonempty(data.refresh_token) &&
+      typeof data.expires_in === "number" &&
+      data.expires_in > 0,
+    "百度未返回完整授权信息，请重新连接。",
+  );
+  ensure(
+    nonempty(data.scope) && data.scope.split(/[\s,]+/).includes("netdisk"),
+    "未获得网盘权限，请检查应用权限。",
+  );
+  return {
+    access: data.access_token,
+    refresh: data.refresh_token,
+    expires: Date.now() + data.expires_in * 1000,
+  };
+}
+export class Account {
+  private readonly slot: string;
+  constructor(
+    private storage: Pick<SecretStorage, "getSecret" | "setSecret">,
+    readonly http: Http,
+    instance: string,
+  ) {
+    ensure(validId(instance));
+    this.slot = storageKey + "-" + instance;
+  }
+  private store(value: string) {
+    this.http.guard();
+    try {
+      this.storage.setSecret(this.slot, value);
+      ensure((this.storage.getSecret(this.slot) ?? "") === value);
+    } catch {
+      throw new Failure("无法验证本机凭证存储，请检查 Obsidian 版本及权限。");
+    }
+  }
+  clear() {
+    this.store("");
+  }
+  load() {
+    const raw = this.storage.getSecret(this.slot);
+    if (!raw) return;
+    try {
+      const s: Session = JSON.parse(raw);
+      config(s);
+      ensure(
+        validId(s.id) &&
+          nonempty(s.owner) &&
+          nonempty(s.access) &&
+          nonempty(s.refresh) &&
+          Number.isFinite(s.expires),
+      );
+      return s;
+    } catch {
+      throw new Failure("本机连接记录损坏，请清除后重新授权。");
+    }
+  }
+  async begin(c: Config) {
+    config(c);
+    const d = await this.http.call(oauth + "device/code", {
+      client_id: c.key,
+      response_type: "device_code",
+      scope: "basic,netdisk",
+    });
+    ensure(
+      nonempty(d.device_code) &&
+        nonempty(d.user_code) &&
+        Number.isFinite(d.expires_in) &&
+        d.expires_in > 0,
+    );
+    return {
+      code: String(d.device_code),
+      user: String(d.user_code),
+      url: trusted(d.verification_url).href,
+      until: Date.now() + 1000 * d.expires_in,
+      wait:
+        1000 * (Number.isFinite(d.interval) && d.interval > 0 ? d.interval : 5),
+      next: 0,
+    };
+  }
+  async finish(c: Config, p: Awaited<ReturnType<Account["begin"]>>) {
+    config(c);
+    ensure(Date.now() < p.until, "授权码过期，请重新连接。");
+    ensure(Date.now() >= p.next, "请稍后再检查授权。");
+    p.next = Date.now() + p.wait;
+    const data = await this.http.call(oauth + "token", {
+      grant_type: "device_token",
+      code: p.code,
+      client_id: c.key,
+      client_secret: c.secret,
+    });
+    const t = tokens(data);
+    const owner = await this.user(t.access);
+    const session = { ...c, ...t, owner: owner.id, id: uuid() };
+    this.store(JSON.stringify(session));
+    return owner.name;
+  }
+  private async user(access: string) {
+    const u = await this.http.call("https://pan.baidu.com/rest/2.0/xpan/nas", {
+      method: "uinfo",
+      vip_version: "v2",
+      access_token: access,
+    });
+    ensure(/^[1-9]\d*$/.test(String(u.uk)), "无法识别百度账号，请重新授权。");
+    return {
+      id: String(u.uk),
+      name: nonempty(u.netdisk_name) ? String(u.netdisk_name) : "百度网盘账号",
+    };
+  }
+  async connectReadOnly(device: string) {
+    const s = this.load();
+    if (!s || s.id !== device || Date.now() + 120000 >= s.expires) return;
+    return this.verified(s);
+  }
+  async connect() {
+    const s = this.load();
+    ensure(s, "请先连接百度网盘。");
+    if (Date.now() + 120000 >= s.expires) {
+      const data = await this.http.call(oauth + "token", {
+        grant_type: "refresh_token",
+        refresh_token: s.refresh,
+        client_id: s.key,
+        client_secret: s.secret,
+      });
+      Object.assign(s, tokens(data));
+      this.store(JSON.stringify(s));
+    }
+    return this.verified(s);
+  }
+  private async verified(s: Session) {
+    const owner = await this.user(s.access);
+    ensure(owner.id === s.owner, "百度账号已变化，停止传输。请重新授权。");
+    return { access: s.access, root: s.root, id: s.id, name: owner.name };
+  }
+}

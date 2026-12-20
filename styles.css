@@ -1,0 +1,80 @@
+.bvs-panel {
+  overflow-wrap: anywhere;
+}
+.bvs-panel .bvs-label {
+  margin-top: 0;
+  font-weight: var(--font-semibold);
+  color: var(--text-muted);
+}
+.bvs-panel .setting-item {
+  flex-wrap: wrap;
+  gap: var(--size-4-2);
+}
+.bvs-panel .setting-item-info {
+  min-width: 0;
+}
+.bvs-panel .bvs-summary {
+  margin-block: var(--size-4-3);
+  padding: var(--size-4-4);
+  background: var(--background-secondary);
+  border-radius: var(--radius-m);
+}
+.bvs-panel .bvs-note {
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+  margin-bottom: 0;
+}
+.bvs-panel .bvs-warning {
+  color: var(--text-warning);
+}
+.bvs-center .setting-item-control {
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.bvs-center select {
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+.bvs-center .bvs-field {
+  display: block;
+  margin-block: 1em;
+}
+.bvs-center .bvs-field input {
+  display: block;
+  width: 100%;
+  margin-top: 0.35em;
+}
+.bvs-center .bvs-code {
+  display: block;
+  font-size: 1.5em;
+  margin-block: 0.6em;
+  user-select: text;
+}
+.bvs-center .bvs-list {
+  max-height: 12rem;
+  overflow: auto;
+  font-size: var(--font-ui-small);
+}
+.bvs-center summary {
+  cursor: pointer;
+}
+.bvs-center .bvs-setup {
+  margin-block: var(--size-4-3);
+  font-size: var(--font-ui-small);
+}
+.bvs-center .bvs-setup summary {
+  color: var(--text-accent);
+  padding-block: var(--size-4-2);
+}
+.bvs-center pre.bvs-list {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.bvs-center .setting-item-control input {
+  max-width: 100%;
+}
+.bvs-center .bvs-summary {
+  user-select: text;
+}
