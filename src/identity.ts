@@ -2,6 +2,9 @@ import type { Vault } from "obsidian";
 import { ensure, Failure } from "./core";
 
 export const brand = "Penvoryn";
+// App storage belongs to the vault. Changing the installation ID must not
+// rotate the device's SecretStorage slot or split its sync baseline.
+export const instanceKey = "baidu-vault-sync-instance-v1";
 
 // Only inspect the vault's enabled IDs, never the other plugin's settings.
 export async function checkExclusive(vault: Vault) {
@@ -19,6 +22,11 @@ export async function checkExclusive(vault: Vault) {
         " 已暂停。请检查插件列表并重启 Obsidian。",
     );
   }
+  ensure(
+    !ids.includes("qingzhu-netdisk-private-7c41d8"),
+    brand +
+      " 已暂停。请在第三方插件中停用旧版（0.8.38 及以前），保留原授权，只启用新版后重启 Obsidian。",
+  );
   ensure(
     !ids.includes("baidu-vault-sync"),
     brand +

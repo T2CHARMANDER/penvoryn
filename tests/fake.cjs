@@ -18,6 +18,28 @@ if (!process.versions.electron) {
   Object.assign(exports, bundle.exports);
 }
 
+exports.privateId = "qingzhu-netdisk-private-7c41d8";
+exports.packaged = function packaged(version) {
+  const patch = version.startsWith("0.8.")
+    ? Number(version.split(".")[2])
+    : Infinity;
+  const id = patch < 39 ? exports.privateId : require("../manifest.json").id;
+  const prefix = patch < 38 ? "Qingzhu-Android-Upgrade-" : "Penvoryn-Upgrade-";
+  const read = (name) =>
+    require("node:child_process").execFileSync(
+      "tar",
+      [
+        "-xOf",
+        "dist/" + prefix + version + ".zip",
+        ".obsidian/plugins/" + id + "/" + name,
+      ],
+      { windowsHide: true, encoding: "utf8" },
+    );
+  const manifest = JSON.parse(read("manifest.json"));
+  assert.equal(manifest.version, version);
+  assert.equal(manifest.id, id);
+  return { manifest, code: read("main.js") };
+};
 exports.vault = function vault(files = {}) {
   const entries = new Map(),
     dirs = new Set();

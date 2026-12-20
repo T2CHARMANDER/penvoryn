@@ -1,5 +1,5 @@
 import { App, Modal, Platform, Setting, requestUrl } from "obsidian";
-import { brand, checkExclusive } from "../identity";
+import { brand, checkExclusive, instanceKey } from "../identity";
 import {
   networkLabels,
   networkScope,
@@ -46,6 +46,7 @@ import {
   savePolicy,
 } from "../history";
 import {
+  hasBinding,
   loadBinding,
   saveBinding,
   uploadBinding,
@@ -80,7 +81,6 @@ type Action = () => Promise<void> | void;
 // Cache payloads can be hydrated by a read. Compare the durable IDs instead.
 const snapshot = (state?: Binding) =>
   state && JSON.stringify({ ...state, cache: state.cache.map(([id]) => id) });
-const instanceKey = "baidu-vault-sync-instance-v1";
 export class Center extends Modal {
   private stopped = false;
   private readonly pendingReads = new Set<() => void>();
@@ -174,12 +174,38 @@ export class Center extends Modal {
       instance,
     );
   }
-  onOpen() {
+  async onOpen() {
     this.contentEl.addClass("bvs-panel", "bvs-center");
+    // Even opening the home page can allocate an instance or read a secret.
+    // Recheck on each action as well: the enabled list can change meanwhile.
+    try {
+      await checkExclusive(this.app.vault);
+    } catch (error) {
+      if (this.stopped) return;
+      this.page(brand);
+      this.note(
+        error instanceof Failure
+          ? error.message
+          : "无法核对插件状态，请重启 Obsidian。",
+        true,
+      );
+      return;
+    }
+    if (this.stopped) return;
     try {
       if (this.app.secretStorage) {
         let instance = this.app.loadLocalStorage(instanceKey);
         if (instance === null) {
+          if (hasBinding(this.app)) {
+            this.page(brand);
+            this.note(
+              "本库已有绑定，但找不到原授权标识。请核对原设备和本地库，不要重新建库或清除数据。",
+              true,
+            );
+            if (loadBinding(this.app))
+              this.row("版本历史", "", "历史管理", () => this.localHistory());
+            return;
+          }
           instance = uuid();
           this.app.saveLocalStorage(instanceKey, instance);
           ensure(this.app.loadLocalStorage(instanceKey) === instance);
@@ -297,6 +323,13 @@ export class Center extends Modal {
     let blocked = false;
     try {
       session = this.account?.load();
+      if (this.account && !session && hasBinding(this.app)) {
+        this.note(
+          "原绑定仍在，但未读到对应的授权。请先重启并核对原设备和本地库，不要重新建库或清除数据。",
+          true,
+        );
+        return;
+      }
     } catch {
       blocked = true;
     }
@@ -1058,9 +1091,9 @@ export class Center extends Modal {
     );
     this.back();
   }
-  private async connect(acc = this.account!) {
+  private async connect(acc = this.account!, expectedDevice?: string) {
     this.report("正在核对百度账号…");
-    return new Drive(acc.http, await acc.connect());
+    return new Drive(acc.http, await acc.connect(expectedDevice));
   }
   private syncNetwork(s: Binding) {
     const network = networkSession(s.network);
@@ -1072,6 +1105,7 @@ export class Center extends Modal {
       guard();
       const drive = await this.connect(
         this.accountFor(this.instance!, this.guard, network.check),
+        s.device,
       );
       guard();
       return drive;
@@ -2297,7 +2331,19 @@ export class Center extends Modal {
       );
     this.back();
   }
+  private checkNewLogin() {
+    this.guard();
+    ensure(
+      this.instance &&
+        this.app.loadLocalStorage(instanceKey) === this.instance &&
+        !hasBinding(this.app) &&
+        this.account &&
+        !this.account.load(),
+      "连接或绑定已变化，请重新打开同步中心核对。",
+    );
+  }
   private login() {
+    this.checkNewLogin();
     this.page("连接百度网盘");
     this.note(
       "请使用你自己的百度网盘应用。凭证保存在本机的 Obsidian 凭证存储中。",
@@ -2348,6 +2394,7 @@ export class Center extends Modal {
           secret: secret.value.trim(),
           root: root.value.trim(),
         };
+        this.checkNewLogin();
         const pending = await this.account!.begin(config);
         this.guard();
         secret.value = "";
@@ -2372,7 +2419,10 @@ export class Center extends Modal {
       "有效至 " + new Date(p.until).toLocaleTimeString(),
       "检查授权",
       async () => {
-        const name = await this.account!.finish(config, p);
+        this.checkNewLogin();
+        const name = await this.accountFor(this.instance!, () =>
+          this.checkNewLogin(),
+        ).finish(config, p);
         this.home("已连接 " + name);
       },
       true,

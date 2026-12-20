@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 
 let folder = "test-vault";
 const id = JSON.parse(await readFile("manifest.json", "utf8")).id;
-assert.equal(id, "qingzhu-netdisk-private-7c41d8");
+assert.equal(id, "penvoryn");
 for (const segment of ["", ".obsidian", "plugins", id]) {
   folder = join(folder, segment);
   try {

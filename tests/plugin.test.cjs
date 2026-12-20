@@ -4,7 +4,12 @@ const vm = require("node:vm");
 const { readFileSync } = require("node:fs");
 const manifest = require("../manifest.json");
 const built = readFileSync("./dist/" + manifest.id + "/main.js", "utf8");
-function launch({ mobile = false, available = true, supported = true } = {}) {
+function launch({
+  mobile = false,
+  available = true,
+  supported = true,
+  kit,
+} = {}) {
   const dialogs = new Set();
   const actions = new Map();
   const dropdowns = new Map();
@@ -158,7 +163,7 @@ function launch({ mobile = false, available = true, supported = true } = {}) {
       }
       open() {
         dialogs.add(this);
-        this.onOpen();
+        this.ready = this.onOpen();
       }
       close() {
         dialogs.delete(this);
@@ -173,7 +178,7 @@ function launch({ mobile = false, available = true, supported = true } = {}) {
   const clock = { offset: 0 };
   const nav = { onLine: true };
   const { indexedDB, entries: journal } = require("./rotation-fake.cjs")();
-  vm.runInNewContext(built, {
+  vm.runInNewContext(kit?.code ?? built, {
     indexedDB,
     Date: class extends Date {
       static now() {
@@ -232,7 +237,7 @@ function launch({ mobile = false, available = true, supported = true } = {}) {
       getName: () => "demo",
     },
   };
-  plugin.manifest = manifest;
+  plugin.manifest = kit?.manifest ?? manifest;
   plugin.onload();
   return {
     plugin,
@@ -291,6 +296,7 @@ test("bundled mobile menu: files only, offline preview, explicit rollback then q
   const file = new host.TFile(path);
   events.get("file-menu")(menu, file);
   click();
+  await plugin.active?.ready;
   assert(display.includes(path));
   assert(!actions.has("查看云端版本"));
   await actions.get("查看本机版本")();
@@ -310,6 +316,7 @@ test("bundled mobile menu: files only, offline preview, explicit rollback then q
   assert.deepEqual(timers, [10000]);
   assert.equal(dialogs.size, 0);
   click();
+  await plugin.active?.ready;
   assert.equal(dialogs.size, 1);
   plugin.onunload();
 });
@@ -325,6 +332,7 @@ test("mobile old folders: collect only after confirmation, restore missing note 
   for (const n of old) await v.createFolder(n);
   await archive(v, "missing.md", utf8("saved").buffer, false, () => {});
   commands.get("sync-center").callback();
+  await plugin.active?.ready;
   const click = async (label) => {
     const run = actions.get(label);
     assert(run, label + " " + display.join("|"));
@@ -373,6 +381,7 @@ for (const mobile of [false, true])
         const newer = utf8("另存的新内容").buffer;
         await archive(v, path, draft, true, () => {});
         commands.get("sync-center").callback();
+        await plugin.active?.ready;
         const click = async (label) => {
           const fn = actions.get(label);
           assert(fn, label + " " + display.join("|"));
@@ -472,7 +481,7 @@ test("rejects both sides of collisions, unsafe segments, bad sizes and directory
   assert.equal(summary.review, 21);
 });
 test("failed or invalid inventory blocks sync without leaking raw errors", async () => {
-  const { plugin, click, dialogs, display } = connected();
+  const { plugin, click, dialogs, display } = await connected();
   [...dialogs][0].connect = async () => ({
     channel: async (id) => ({ id, device: id, list: async () => [] }),
   });
@@ -520,6 +529,7 @@ for (const mobile of [false, true])
       plugin.app.vault = require("./fake.cjs").vault();
       plugin.app.vault.getName = () => "demo";
       commands.get("sync-center").callback();
+      await plugin.active?.ready;
       assert.match(plugin.active.title, /Penvoryn/);
       await actions.get("开始连接")();
       const guide = display.join(" ");
@@ -551,7 +561,61 @@ for (const mobile of [false, true])
       plugin.onunload();
     },
   );
-test("mobile home has no archive controls, even with old files present", () => {
+for (const changed of ["none", "binding", "session"]) {
+  test(
+    "community identity: first login rechecks local ownership before writing, change=" +
+      changed,
+    async () => {
+      const { fake, vault, bind, uuid } = require("./fake.cjs");
+      const { plugin, fields, host, actions, display } = launch({
+        mobile: true,
+      });
+      const api = fake();
+      const app = plugin.app;
+      const saved = new Map();
+      app.vault = vault();
+      app.vault.getName = () => "demo";
+      app.loadLocalStorage = (k) => saved.get(k) ?? null;
+      app.saveLocalStorage = (k, v) => saved.set(k, v);
+      let raw = null,
+        writes = 0;
+      Object.defineProperty(app, "secretStorage", {
+        value: {
+          getSecret: () => raw,
+          setSecret: (k, v) => {
+            writes++;
+            raw = v;
+          },
+        },
+      });
+      host.requestUrl = async (req) => {
+        const result = await api.send(req);
+        if (req.url.includes("method=uinfo")) {
+          if (changed === "binding")
+            saved.set(uploadSlot, bind(uuid(), uuid(), "other"));
+          if (changed === "session") raw = "unrecognized";
+        }
+        return result;
+      };
+      plugin.center();
+      await plugin.active.ready;
+      await actions.get("开始连接")();
+      fields[0].el.value = "fake-key";
+      fields[1].el.value = "fake-secret";
+      fields[2].el.value = api.root;
+      await actions.get("确认测试库并获取授权码")();
+      assert(actions.has("检查授权"), display.join(" "));
+      await actions.get("检查授权")();
+      assert.equal(writes, changed === "none" ? 1 : 0, display.join(" "));
+      if (changed === "none") assert.equal(JSON.parse(raw).owner, "11");
+      if (changed === "session") assert.equal(raw, "unrecognized");
+      if (changed === "binding")
+        assert.equal(saved.get(uploadSlot).name, "other");
+      plugin.onunload();
+    },
+  );
+}
+test("mobile home has no archive controls, even with old files present", async () => {
   assert.doesNotMatch(
     built,
     /bvs-backup-v1|旧版 ZIP|恢复旧备份|查看快照|legacyRestore/,
@@ -575,6 +639,7 @@ test("mobile home has no archive controls, even with old files present", () => {
     v.getName = () => "test";
     plugin.app.vault = v;
     commands.get("sync-center").callback();
+    await plugin.active?.ready;
     assert.deepEqual(
       [...actions.keys()],
       available ? ["开始连接", "历史管理"] : ["历史管理"],
@@ -584,9 +649,9 @@ test("mobile home has no archive controls, even with old files present", () => {
     plugin.onunload();
   }
 });
-function connected(broken = false, mobile = false) {
+async function connected(broken = false, mobile = false, kit) {
   const { uuid, bind, vault } = require("./fake.cjs");
-  const ui = launch({ mobile });
+  const ui = launch({ mobile, kit });
   const id = uuid();
   const state = bind(id, id, "demo");
   state.auto = true;
@@ -596,6 +661,8 @@ function connected(broken = false, mobile = false) {
   ]);
   const app = ui.plugin.app;
   app.vault = vault();
+  if (kit)
+    app.vault.adapter.read = async () => JSON.stringify([kit.manifest.id]);
   app.vault.getName = () => "demo";
   if (!mobile)
     ui.host.desktopRequire = require("./desktop-host.cjs")(app.vault);
@@ -622,6 +689,7 @@ function connected(broken = false, mobile = false) {
     },
   });
   ui.commands.get("sync-center").callback();
+  await ui.plugin.active?.ready;
   const click = async (label) => {
     const fn = ui.actions.get(label);
     assert(fn, label + " missing: " + ui.display.join(" "));
@@ -632,11 +700,14 @@ function connected(broken = false, mobile = false) {
 }
 const uploadSlot = "baidu-vault-sync-binding-v1";
 test("mobile network: exactly three device-local choices; policy alone keeps confirmed scope", async () => {
-  const pc = connected();
+  const pc = await connected();
   await pc.click("同步设置");
   assert(!pc.dropdowns.has("移动数据同步"));
   pc.plugin.onunload();
-  const { plugin, click, storage, actions, dropdowns } = connected(false, true);
+  const { plugin, click, storage, actions, dropdowns } = await connected(
+    false,
+    true,
+  );
   const state = () => storage.get(uploadSlot);
   Object.assign(state(), { ready: true, attachments: true });
   await click("同步设置");
@@ -666,7 +737,7 @@ test("mobile network: exactly three device-local choices; policy alone keeps con
 // can change between preview, a token refresh and the next list or body call.
 async function networkDialog(network, type, ready = true) {
   const { fake, Drive, Http, utf8 } = require("./fake.cjs");
-  const ui = connected(false, true);
+  const ui = await connected(false, true);
   const { plugin, host, storage, nav, actions } = ui;
   plugin.active.close();
   actions.clear();
@@ -691,6 +762,7 @@ async function networkDialog(network, type, ready = true) {
   await plugin.app.vault.createBinary("note.MD", utf8("short").buffer);
   await plugin.app.vault.createBinary("tiny.png", utf8("a").buffer);
   plugin.center();
+  await plugin.active?.ready;
   return { ...ui, state, api };
 }
 test("mobile network: Wi-Fi only refuses manual scans on cellular and unknown transport, not local settings", async () => {
@@ -890,9 +962,9 @@ test("mobile network: completed token rotation survives loss of Wi-Fi without is
   assert(!actions.has("确认同步"));
   plugin.onunload();
 });
-test("desktop archive: choice and recovery require desktop; existing sync never opts into upload", () => {
+test("desktop archive: choice and recovery require desktop; existing sync never opts into upload", async () => {
   for (const mobile of [false, true]) {
-    const { actions, storage, plugin, host } = connected(false, mobile);
+    const { actions, storage, plugin, host } = await connected(false, mobile);
     const reset = () => {
       actions.clear();
       plugin.active.home();
@@ -932,8 +1004,8 @@ function modeHome(ui) {
   assert.equal(primary.has("选择同步模式"), primary.has("选择上传模式"));
   assert(!actions.has("创建远程库") && !actions.has("加入远程库"));
 }
-function unboundDesktop() {
-  const ui = connected();
+async function unboundDesktop() {
+  const ui = await connected();
   const { fake, Drive, Http } = require("./fake.cjs");
   const api = fake();
   const drive = new Drive(new Http(api.send, () => {}), {
@@ -953,7 +1025,7 @@ function unboundDesktop() {
   return { ...ui, drive, api, connects: () => connects };
 }
 test("desktop mode picker: both paths are local until confirmation; returning preserves the choice screen", async () => {
-  const ui = unboundDesktop();
+  const ui = await unboundDesktop();
   const { click, actions, storage, secret, plugin, connects, api } = ui;
   const before = structuredClone(storage),
     auth = secret();
@@ -987,7 +1059,7 @@ for (const label of ["选择上传模式", "选择同步模式"])
     async () => {
       const { bind, uuid } = require("./fake.cjs");
       const { id, storage, actions, click, plugin, connects, display } =
-        unboundDesktop();
+        await unboundDesktop();
       const replacement = bind(uuid(), id, "new");
       storage.set(uploadSlot, replacement);
       await click(label);
@@ -1009,7 +1081,7 @@ for (const create of [true, false])
       async () => {
         const { bind, uuid, Drive, Http } = require("./fake.cjs");
         const { id, storage, actions, click, plugin, drive, display, api } =
-          unboundDesktop();
+          await unboundDesktop();
         const remoteId = create ? id : uuid();
         if (!create) {
           const peer = new Drive(new Http(api.send, () => {}), {
@@ -1051,9 +1123,9 @@ for (const create of [true, false])
         plugin.onunload();
       },
     );
-async function desktopArchive() {
+async function desktopArchive(kit) {
   const { fake, Drive, Http, utf8, uploadId } = require("./fake.cjs");
-  const ui = connected(),
+  const ui = await connected(false, false, kit),
     { plugin, id, storage, actions, click } = ui;
   const api = fake();
   api.allowArchive = true;
@@ -1126,6 +1198,48 @@ async function desktopArchive() {
     connects: () => connects,
   };
 }
+if (process.env.QINGZHU_UPGRADE_REPLAY === "1")
+  test("cross-ID: keep the desktop upload archive and latest point through upgrade and rollback", async () => {
+    const { packaged } = require("./fake.cjs");
+    const previous = packaged("0.8.38");
+    const old = await desktopArchive(previous);
+    await old.publish();
+    const before = structuredClone(old.current());
+    const original = old.secret();
+    old.plugin.onunload();
+    const open = async (kit) => {
+      const ui = launch({ kit });
+      ui.host.desktopRequire = old.host.desktopRequire;
+      ui.plugin.app = old.plugin.app;
+      old.v.adapter.read = async () => JSON.stringify([kit.manifest.id]);
+      ui.plugin.center();
+      await ui.plugin.active.ready;
+      assert(ui.actions.has("立即上传"), ui.display.join(" "));
+      assert(!ui.actions.has("查看同步差异"));
+      assert.equal(old.secret(), original);
+      ui.plugin.active.connect = async () => old.drive;
+      return ui;
+    };
+    old.api.calls.length = 0;
+    const next = await open(packaged(manifest.version));
+    assert.deepEqual(structuredClone(old.current()), before);
+    assert.equal(old.api.calls.length, 0);
+    await old.v.process(old.v.getFileByPath("Note.md"), () => "after upgrade");
+    for (const step of ["立即上传", "核对云端", "确认上传"])
+      await next.actions.get(step)();
+    assert.match(next.display.join(" "), /上传完成/);
+    const saved = structuredClone(old.current());
+    assert.notEqual(saved.last, before.last);
+    assert.deepEqual(saved, { ...before, last: saved.last });
+    next.plugin.onunload();
+    const rollback = await open(previous);
+    assert.deepEqual(structuredClone(old.current()), saved);
+    await rollback.actions.get("找回存档")();
+    await rollback.actions.get("查看恢复点")();
+    for (const point of [before, saved])
+      assert(rollback.display.join(" ").includes(point.last.slice(0, 12)));
+    rollback.plugin.onunload();
+  });
 test("desktop archive: fresh unbound client can find and read a rolled upload using only the cloud", async () => {
   const { Drive, Http, utf8 } = require("./fake.cjs");
   const source = await desktopArchive();
@@ -1140,7 +1254,8 @@ test("desktop archive: fresh unbound client can find and read a rolled upload us
     ids.push(source.current().last.slice(0, 12));
   }
   source.plugin.onunload();
-  const { id, plugin, actions, display, storage, journal, click } = connected();
+  const { id, plugin, actions, display, storage, journal, click } =
+    await connected();
   assert.notEqual(source.id, id);
   storage.delete(uploadSlot);
   actions.clear();
@@ -1696,7 +1811,7 @@ for (const change of [
       }
       return res;
     };
-    modal.onOpen();
+    await modal.onOpen();
     await review();
     await click("确认上传");
     assert(interruptedAt, display.join(" "));
@@ -1796,7 +1911,7 @@ for (const mode of ["push", "pull", "unbound"])
       mode,
     async () => {
       const { fake, Drive, Http, utf8, saveArchive } = require("./fake.cjs");
-      const { plugin, id, storage, click, actions } = connected();
+      const { plugin, id, storage, click, actions } = await connected();
       const modal = plugin.active;
       const api = fake();
       api.allowArchive = true;
@@ -1931,10 +2046,8 @@ for (const mobile of [false, true]) {
     "network hint: changes in place only for ready automation, mobile=" +
       mobile,
     async () => {
-      const { dialogs, nav, display, storage, click, actions } = connected(
-        false,
-        mobile,
-      );
+      const { dialogs, nav, display, storage, click, actions } =
+        await connected(false, mobile);
       const state = storage.get("baidu-vault-sync-binding-v1");
       const modal = [...dialogs][0];
       assert.doesNotMatch(display.join(" "), /自动检查条件/);
@@ -1977,7 +2090,7 @@ for (const mobile of [true, false]) {
     test(
       "read status: online flag, mobile=" + mobile + ", HTTP=" + status,
       async () => {
-        const ui = stalledHistory(mobile);
+        const ui = await stalledHistory(mobile);
         const { dialogs, storage, plugin, nav, display, host } = ui;
         [...dialogs][0].close();
         storage.get("baidu-vault-sync-binding-v1").ready = true;
@@ -1990,6 +2103,7 @@ for (const mobile of [true, false]) {
         assert.equal(nav.onLine, true);
         await plugin.automatic();
         plugin.center();
+        await plugin.active?.ready;
         const modal = [...dialogs][0];
         const text = display.join(" ");
         assert.equal(calls, 1);
@@ -2023,8 +2137,8 @@ for (const mobile of [true, false]) {
     );
   }
 }
-function stalledHistory(mobile, refresh = false) {
-  const ui = connected(false, mobile);
+async function stalledHistory(mobile, refresh = false) {
+  const ui = await connected(false, mobile);
   const { dialogs, plugin, host } = ui;
   [...dialogs][0].close();
   const session = { ...JSON.parse(ui.secret()), owner: "11" };
@@ -2044,6 +2158,7 @@ function stalledHistory(mobile, refresh = false) {
     }
   };
   plugin.center("Note.md");
+  await plugin.active?.ready;
   return { ...ui, calls, notices, finish };
 }
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -2052,7 +2167,7 @@ for (const mobile of [false, true])
     "soak: cancelled dialogs share pending reads with automation, mobile=" +
       mobile,
     async () => {
-      const ui = stalledHistory(mobile);
+      const ui = await stalledHistory(mobile);
       const { plugin, dialogs, calls, display, click } = ui;
       for (let i = 0; i < 8; i++) {
         const p = click("查看云端版本");
@@ -2060,6 +2175,7 @@ for (const mobile of [false, true])
         [...dialogs][0].close();
         await p;
         plugin.center("Note.md");
+        await plugin.active?.ready;
       }
       assert.equal(calls.length, 3);
       await click("查看云端版本");
@@ -2069,6 +2185,7 @@ for (const mobile of [false, true])
       await plugin.automatic();
       assert.equal(calls.length, 3);
       plugin.center("Note.md");
+      await plugin.active?.ready;
       await click("查看本机版本");
       assert(display.includes("没有本机历史。"));
       ui.finish({ status: 200, json: { uk: 11 } });
@@ -2082,7 +2199,7 @@ for (const mobile of [false, true]) {
     "cancel stalled history, reopen offline and ignore late response: mobile=" +
       mobile,
     async () => {
-      const ui = stalledHistory(mobile);
+      const ui = await stalledHistory(mobile);
       const { plugin, dialogs, calls, display, click } = ui;
       const pending = click("查看云端版本");
       await tick();
@@ -2090,6 +2207,7 @@ for (const mobile of [false, true]) {
       [...dialogs][0].close();
       await tick();
       plugin.center("Note.md");
+      await plugin.active?.ready;
       assert.equal(dialogs.size, 1, "closed query still blocks local history");
       await click("查看本机版本");
       assert(display.includes("没有本机历史。"));
@@ -2105,7 +2223,7 @@ for (const mobile of [false, true]) {
   );
 }
 test("cancel stalled history during refresh keeps the lock and explains the wait", async () => {
-  const ui = stalledHistory(true, true);
+  const ui = await stalledHistory(true, true);
   const pending = ui.click("查看云端版本");
   await tick();
   assert.deepEqual(ui.calls, ["/oauth/2.0/token"]);
@@ -2113,17 +2231,19 @@ test("cancel stalled history during refresh keeps the lock and explains the wait
   [...ui.dialogs][0].close();
   await tick();
   ui.plugin.center();
+  await ui.plugin.active?.ready;
   assert.equal(ui.dialogs.size, 0);
   assert.match(ui.notices.join(""), /稍后/);
   ui.finish({ status: 200, json: {} });
   await pending;
   assert.equal(ui.secret(), original);
   ui.plugin.center();
+  await ui.plugin.active?.ready;
   assert.equal(ui.dialogs.size, 1);
   ui.plugin.onunload();
 });
 test("cancel stalled history: a pending upload must settle before the next task", async () => {
-  const ui = stalledHistory(false);
+  const ui = await stalledHistory(false);
   const modal = [...ui.dialogs][0];
   const http = modal.account.http;
   const pending = modal.run(() =>
@@ -2138,18 +2258,131 @@ test("cancel stalled history: a pending upload must settle before the next task"
   modal.close();
   await tick();
   ui.plugin.center();
+  await ui.plugin.active?.ready;
   assert.equal(ui.dialogs.size, 0);
   assert.equal(ui.plugin.active, modal);
   ui.finish({ status: 200, json: {} });
   await pending;
   ui.plugin.center();
+  await ui.plugin.active?.ready;
   assert.equal(ui.dialogs.size, 1);
   ui.plugin.onunload();
 });
-test("private identity: disabled public install is ignored; enabled legacy ID stops manual actions", async () => {
-  assert.equal(manifest.id, "qingzhu-netdisk-private-7c41d8");
+for (const mobile of [false, true]) {
+  test(
+    "community identity: refuse old ID before credentials or manual actions, mobile=" +
+      mobile,
+    async () => {
+      const { plugin, actions, click, storage, secret, display } =
+        await connected(false, mobile);
+      const before = structuredClone(storage);
+      const previous = secret();
+      const { vault, secretStorage } = plugin.app;
+      const valid = vault.adapter.read;
+      vault.adapter.read = async () =>
+        JSON.stringify([manifest.id, "qingzhu-netdisk-private-7c41d8"]);
+      await click("管理连接");
+      assert.match(display.join(" "), /Penvoryn 已暂停.*旧版/);
+      assert(!actions.has("断开"));
+      plugin.active.close();
+      actions.clear();
+      display.length = 0;
+      const read = secretStorage.getSecret;
+      let reads = 0;
+      secretStorage.getSecret = (k) => {
+        reads++;
+        return read(k);
+      };
+      plugin.center();
+      await plugin.active.ready;
+      assert.match(display.join(" "), /Penvoryn 已暂停.*旧版/);
+      assert.equal(actions.size, 0);
+      assert.equal(reads, 0);
+      assert.equal(secret(), previous);
+      assert.deepEqual(structuredClone(storage), before);
+      plugin.active.close();
+      vault.adapter.read = valid;
+      plugin.center();
+      await plugin.active.ready;
+      assert(actions.has("查看同步差异"));
+      assert(reads > 0);
+      assert.deepEqual(structuredClone(storage), before);
+      plugin.onunload();
+    },
+  );
+}
+test("community identity: closing during the enabled-list check never allocates credentials", async () => {
+  const { plugin, storage, actions } = await connected();
+  plugin.active.close();
+  actions.clear();
+  storage.clear();
+  let finish;
+  plugin.app.vault.adapter.read = () =>
+    new Promise((resolve) => {
+      finish = resolve;
+    });
+  plugin.center();
+  const modal = plugin.active;
+  modal.close();
+  finish(JSON.stringify([manifest.id]));
+  await modal.ready;
+  assert.equal(actions.size, 0);
+  assert.equal(storage.size, 0);
+  plugin.onunload();
+});
+for (const upload of [false, true]) {
+  test(
+    "community identity: preserve mode, never rekey a bound vault, upload=" +
+      upload,
+    async () => {
+      const ui = upload ? await desktopArchive() : await connected();
+      if (upload) await ui.publish();
+      const { plugin, actions, storage, secret, display } = ui;
+      const previous = secret();
+      const before = structuredClone(storage);
+      const reopen = async () => {
+        plugin.active.close();
+        actions.clear();
+        plugin.center();
+        await plugin.active.ready;
+      };
+      await reopen();
+      assert.equal(actions.has("立即上传"), upload);
+      assert.equal(actions.has("查看同步差异"), !upload);
+      assert.deepEqual(structuredClone(storage), before);
+      const secrets = plugin.app.secretStorage;
+      const read = secrets.getSecret;
+      secrets.getSecret = () => null;
+      await reopen();
+      assert.match(display.join(" "), /原绑定仍在/);
+      assert(
+        !actions.has("开始连接") &&
+          !actions.has("查看同步差异") &&
+          !actions.has("立即上传"),
+      );
+      assert.deepEqual(structuredClone(storage), before);
+      secrets.getSecret = read;
+      const instanceKey = "baidu-vault-sync-instance-v1";
+      storage.delete(instanceKey);
+      before.delete(instanceKey);
+      await reopen();
+      assert.match(display.join(" "), /找不到原授权标识/);
+      assert(
+        !actions.has("开始连接") &&
+          !actions.has("查看同步差异") &&
+          !actions.has("立即上传"),
+      );
+      assert.equal(actions.has("历史管理"), !upload);
+      assert.deepEqual(structuredClone(storage), before);
+      assert.equal(secret(), previous);
+      plugin.onunload();
+    },
+  );
+}
+test("community identity: disabled public install is ignored; enabled legacy ID stops manual actions", async () => {
+  assert.equal(manifest.id, "penvoryn");
   assert.equal(manifest.name, "Penvoryn Personal Sync for Baidu Netdisk");
-  const { click, dialogs, plugin, display, storage, id } = connected(
+  const { click, dialogs, plugin, display, storage, id } = await connected(
     false,
     true,
   );
@@ -2168,7 +2401,7 @@ test("private identity: disabled public install is ignored; enabled legacy ID st
   assert.equal(storage.get("baidu-vault-sync-binding-v1"), state);
 });
 test("connected home omits backup; unbinding and broken-session recovery stay separate", async () => {
-  const ui = connected();
+  const ui = await connected();
   const { click, actions, secret, storage } = ui;
   assert(
     !actions.has("断开") &&
@@ -2182,7 +2415,7 @@ test("connected home omits backup; unbinding and broken-session recovery stay se
   await click("确认解绑");
   assert(secret());
   modeHome(ui);
-  const broken = connected(true);
+  const broken = await connected(true);
   await broken.click("管理连接");
   await broken.click("断开");
   assert(broken.secret());
@@ -2191,7 +2424,7 @@ test("connected home omits backup; unbinding and broken-session recovery stay se
 });
 test("mobile create, rename and join by name, including missed remote rename and invalid vault", async () => {
   const { fake, Drive, Http, uuid } = require("./fake.cjs");
-  const { click, display, dialogs, id, storage, actions } = connected(
+  const { click, display, dialogs, id, storage, actions } = await connected(
     false,
     true,
   );
@@ -2246,7 +2479,10 @@ for (const mobile of [true, false])
     "scope: scrolled errors are visible and pending saves lock text, mobile=" +
       mobile,
     async () => {
-      const { click, actions, storage, dialogs } = connected(false, mobile);
+      const { click, actions, storage, dialogs } = await connected(
+        false,
+        mobile,
+      );
       const binding = () => storage.get("baidu-vault-sync-binding-v1");
       binding().ready = true;
       binding().exclude = "Private";
@@ -2280,7 +2516,10 @@ for (const mobile of [true, false])
     "scope: reject a bad line without replacing previous rules, mobile=" +
       mobile,
     async () => {
-      const { click, actions, storage, display } = connected(false, mobile);
+      const { click, actions, storage, display } = await connected(
+        false,
+        mobile,
+      );
       const s = () => storage.get("baidu-vault-sync-binding-v1");
       s().ready = true;
       s().exclude = "Private";
@@ -2299,7 +2538,7 @@ for (const mobile of [true, false])
     async () => {
       const { fake, Drive, Http, utf8 } = require("./fake.cjs");
       const { click, id, storage, plugin, dialogs, actions, display } =
-        connected(false, mobile);
+        await connected(false, mobile);
       const key = "baidu-vault-sync-binding-v1";
       const api = fake(),
         drive = new Drive(new Http(api.send, () => {}), {
@@ -2314,6 +2553,7 @@ for (const mobile of [true, false])
       storage.get(key).ready = true;
       [...dialogs][0].close();
       plugin.center();
+      await plugin.active?.ready;
       assert.match(display.join(" "), /排除路径第 1 行/);
       [...dialogs][0].connect = async () => drive;
       await click("同步设置");
@@ -2340,7 +2580,7 @@ for (const mobile of [true, false])
     },
   );
 test("saving unchanged rules keeps automatic sync armed; edits require confirmation", async () => {
-  const { click, actions, storage } = connected();
+  const { click, actions, storage } = await connected();
   const state = () => storage.get("baidu-vault-sync-binding-v1");
   state().ready = true;
   await click("同步设置");
@@ -2356,7 +2596,7 @@ for (const mobile of [false, true]) {
     "bad binding keeps offline history accessible: mobile=" + mobile,
     async () => {
       const { archive, utf8 } = require("./fake.cjs");
-      const ui = connected(false, mobile);
+      const ui = await connected(false, mobile);
       const { dialogs, actions, display, plugin, click, storage } = ui;
       [...dialogs][0].close();
       actions.clear();
@@ -2365,6 +2605,7 @@ for (const mobile of [false, true]) {
       const v = plugin.app.vault;
       await archive(v, "Note.md", utf8("recover").buffer, true, () => {});
       plugin.center();
+      await plugin.active?.ready;
       assert.match(display.join(" "), /绑定损坏/);
       assert(!actions.has("查看同步差异"));
       await click("历史管理");
@@ -2384,7 +2625,7 @@ for (const mobile of [false, true]) {
       mobile,
     async () => {
       const { fake, Drive, Http, utf8 } = require("./fake.cjs");
-      const ui = connected(false, mobile);
+      const ui = await connected(false, mobile);
       const { plugin, storage, dialogs, host, actions, display, click } = ui;
       const api = fake();
       const state = () => storage.get("baidu-vault-sync-binding-v1");
@@ -2416,6 +2657,7 @@ for (const mobile of [false, true]) {
       assert.equal(messages.length, 1);
       assert(!state().auto && state().ready);
       plugin.center();
+      await plugin.active?.ready;
       assert.match(display.join(" "), /自动同步已暂停.*空间不足.*重新启用/);
       await click("同步设置");
       actions.get("启用前台自动同步")(true);
@@ -2438,7 +2680,7 @@ for (const mobile of [false, true]) {
       mobile,
     async () => {
       const { fake, Drive, Http, utf8 } = require("./fake.cjs");
-      const ui = connected(false, mobile);
+      const ui = await connected(false, mobile);
       const { click, storage, id, dialogs, plugin, host } = ui;
       const state = () => storage.get("baidu-vault-sync-binding-v1");
       const session = {
@@ -2482,6 +2724,7 @@ for (const mobile of [false, true]) {
       assert.equal((await c.list()).length, 1);
       assert.equal(state().pending?.rev, rev);
       plugin.center();
+      await plugin.active?.ready;
       await confirm();
       assert.equal(api.uploads.length, before + 1);
       assert.equal(state().pending, undefined);
@@ -2498,7 +2741,7 @@ for (const mobile of [false, true]) {
 }
 test("mobile: enabling auto alone schedules the existing edit on close, once", async () => {
   const { fake, Drive, Http, utf8 } = require("./fake.cjs");
-  const ui = connected(false, true);
+  const ui = await connected(false, true);
   const { click, storage, id, dialogs, plugin, actions, timers, display } = ui;
   const state = () => storage.get("baidu-vault-sync-binding-v1");
   state().auto = false;
@@ -2551,10 +2794,8 @@ test("mobile: old pending rules and scope edits cannot silently arm auto", async
     ["editExclusions", "Secret"],
     [null, null],
   ]) {
-    const { click, storage, actions, dialogs, timers, display } = connected(
-      false,
-      true,
-    );
+    const { click, storage, actions, dialogs, timers, display } =
+      await connected(false, true);
     const state = () => storage.get("baidu-vault-sync-binding-v1");
     state().ready = !!key;
     state().auto = false;
@@ -2571,7 +2812,7 @@ test("mobile: old pending rules and scope edits cannot silently arm auto", async
 test("mobile: pending 0.8.2 edit waits for confirmation, then disabling auto cancels the follow-up", async () => {
   const { fake, Drive, Http, utf8 } = require("./fake.cjs");
   const { click, storage, id, dialogs, plugin, actions, timers, display } =
-    connected(false, true);
+    await connected(false, true);
   const state = () => storage.get("baidu-vault-sync-binding-v1");
   const api = fake();
   const drive = new Drive(new Http(api.send, () => {}), {
@@ -2595,6 +2836,7 @@ test("mobile: pending 0.8.2 edit waits for confirmation, then disabling auto can
   timers.length = 0;
   await plugin.automatic();
   plugin.center();
+  await plugin.active?.ready;
   [...dialogs][0].connect = async () => drive;
   assert.match(display.join(" "), /自动同步待确认/);
   await click("查看同步差异");
@@ -2616,7 +2858,8 @@ test("mobile: pending 0.8.2 edit waits for confirmation, then disabling auto can
 });
 test("first confirmation, idle diff, upload, history, delete and old path in bundled center", async () => {
   const { fake, Drive, Http, utf8 } = require("./fake.cjs");
-  const { click, dialogs, actions, display, plugin, id, storage } = connected();
+  const { click, dialogs, actions, display, plugin, id, storage } =
+    await connected();
   const api = fake();
   const drive = new Drive(new Http(api.send, () => {}), {
     id,
@@ -2665,10 +2908,8 @@ test("mobile: two same-size SVG revisions, offline local preview, cancel and pro
     readHistory,
     inventory,
   } = require("./fake.cjs");
-  const { click, dialogs, actions, display, plugin, id, storage } = connected(
-    false,
-    true,
-  );
+  const { click, dialogs, actions, display, plugin, id, storage } =
+    await connected(false, true);
   const api = fake(),
     noop = () => {};
   const make = (device) =>
@@ -2681,7 +2922,7 @@ test("mobile: two same-size SVG revisions, offline local preview, cancel and pro
   const drive = make(id);
   await drive.initialize("demo");
   await drive.channel(id, true);
-  const sender = connected(false, false);
+  const sender = await connected(false, false);
   const state = "baidu-vault-sync-binding-v1";
   sender.storage.get(state).id = id;
   for (const ui of [storage, sender.storage]) ui.get(state).attachments = true;
@@ -2763,7 +3004,7 @@ for (const mobile of [false, true])
     async () => {
       const { fake, Http, Drive, utf8 } = require("./fake.cjs");
       const { click, actions, dialogs, display, clock, plugin, id, storage } =
-        connected(false, mobile);
+        await connected(false, mobile);
       const api = fake(),
         drive = new Drive(new Http(api.send, () => {}), {
           id,
@@ -2827,7 +3068,7 @@ for (const mobile of [false, true])
   test("abandoned upload preview and consent, mobile=" + mobile, async () => {
     const { fake, Http, Drive, utf8 } = require("./fake.cjs");
     const { click, actions, dialogs, display, clock, plugin, id, storage } =
-      connected(false, mobile);
+      await connected(false, mobile);
     const api = fake(),
       drive = new Drive(new Http(api.send, () => {}), {
         id,
@@ -2882,10 +3123,8 @@ for (const mobile of [false, true])
   });
 test("bundled mobile history: preview alone cannot delete, confirmation applies to one preview only", async () => {
   const { fake, Http, Drive, utf8 } = require("./fake.cjs");
-  const { click, actions, dialogs, display, clock, plugin, id } = connected(
-    false,
-    true,
-  );
+  const { click, actions, dialogs, display, clock, plugin, id } =
+    await connected(false, true);
   const api = fake(),
     drive = new Drive(new Http(api.send, () => {}), {
       root: api.root,

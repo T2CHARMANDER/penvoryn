@@ -342,9 +342,13 @@ export class Account {
     if (!s || s.id !== device || Date.now() + 120000 >= s.expires) return;
     return this.verified(s);
   }
-  async connect() {
+  async connect(expectedDevice?: string) {
     const s = this.load();
     ensure(s, "请先连接百度网盘。");
+    ensure(
+      expectedDevice === undefined || s.id === expectedDevice,
+      "授权与原绑定设备不符，请核对本地库和账号。",
+    );
     if (Date.now() + 120000 >= s.expires) {
       const data = await this.http.call(oauth + "token", {
         grant_type: "refresh_token",

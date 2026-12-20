@@ -33,7 +33,7 @@ import {
 import { Failure, ensure } from "./core";
 import { Center } from "./ui/center";
 import { policy, cleanup } from "./history";
-import { brand, checkExclusive } from "./identity";
+import { brand, checkExclusive, instanceKey } from "./identity";
 import { ImagePreview, keepImageTab } from "./obsidian/image-preview";
 import { exclusions } from "./obsidian/vault-preview";
 import {
@@ -69,7 +69,9 @@ class SyncSettings extends PluginSettingTab {
     showStatus(this.containerEl, this.app, this.sync.manifest.minAppVersion);
     new Setting(this.containerEl)
       .setName(this.sync.manifest.name + " v" + this.sync.manifest.version)
-      .setDesc("请勿同时启用 Baidu Vault Sync。查看同步差异或管理本库用途。")
+      .setDesc(
+        "请勿同时启用旧版或 Baidu Vault Sync。查看同步差异或管理本库用途。",
+      )
       .addButton((b) =>
         b
           .setButtonText("打开同步中心")
@@ -243,9 +245,7 @@ export default class PenvorynPlugin extends Plugin {
       };
       await checkExclusive(this.app.vault);
       guard();
-      const instance = this.app.loadLocalStorage(
-        "baidu-vault-sync-instance-v1",
-      );
+      const instance = this.app.loadLocalStorage(instanceKey);
       const account = new Account(
         this.app.secretStorage,
         new Http(
@@ -265,7 +265,7 @@ export default class PenvorynPlugin extends Plugin {
       );
       const connection = hint
         ? await account.connectReadOnly(s.device)
-        : await account.connect();
+        : await account.connect(s.device);
       if (!connection) return;
       guard();
       const drive = new Drive(account.http, connection);
@@ -560,9 +560,13 @@ export default class PenvorynPlugin extends Plugin {
           await cleanup(this.app.vault, policy(this.app), () =>
             ensure(!this.off && !document.hidden),
           );
-        } catch {
+        } catch (error) {
           if (!this.off && !document.hidden)
-            new Notice("本地历史清理未完成，请检查历史管理。");
+            this.warnOnce(
+              error instanceof Failure
+                ? error.message
+                : "本地历史清理未完成，请检查历史管理。",
+            );
         } finally {
           this.running = false;
           this.resume();

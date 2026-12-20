@@ -1,8 +1,8 @@
 {
-  "id": "qingzhu-netdisk-private-7c41d8",
+  "id": "penvoryn",
   "name": "Penvoryn Personal Sync for Baidu Netdisk",
   "author": "Penvoryn Contributors",
-  "version": "0.8.38",
+  "version": "0.8.39",
   "minAppVersion": "1.11.4",
   "description": "Sync notes and attachments with your own Baidu Netdisk application or keep separate desktop recovery points. Test vaults only. Cloud content is not encrypted by the plugin.",
   "isDesktopOnly": false

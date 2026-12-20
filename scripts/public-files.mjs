@@ -8,6 +8,8 @@ import {
 } from "node:fs/promises";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { build } from "esbuild";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const allowed = [
@@ -118,7 +120,127 @@ async function checked(name) {
   return bytes;
 }
 
-export async function verifyRelease(id) {
+// Offline checks only. Check the live directory for name/ID conflicts separately.
+// Validate the published rules before pinning this project's installation ID.
+export function validateManifest(manifest, pkg, lock) {
+  const {
+    id,
+    name,
+    author,
+    description,
+    version,
+    minAppVersion,
+    isDesktopOnly,
+  } = manifest ?? {};
+  if (
+    typeof id !== "string" ||
+    !/^[a-z]+(?:-[a-z]+)*$/.test(id) ||
+    id.includes("obsidian") ||
+    id.endsWith("plugin")
+  )
+    throw Error(
+      "Invalid community plugin id: use lowercase letters and hyphens, no obsidian or plugin suffix",
+    );
+  if (
+    typeof name !== "string" ||
+    !/^[a-zA-Z0-9 ()+-]+$/.test(name) ||
+    /obsidian|obsi-|-sidian|plugin/i.test(name)
+  )
+    throw Error("Invalid community plugin name");
+  if (id !== "penvoryn" || name !== "Penvoryn Personal Sync for Baidu Netdisk")
+    throw Error("Unexpected Penvoryn identity");
+  if (typeof author !== "string" || !author.trim())
+    throw Error("Missing manifest author");
+  if (
+    typeof description !== "string" ||
+    description.length > 250 ||
+    description.trim() !== description ||
+    !/^[ -~]+\.$/.test(description)
+  )
+    throw Error("Expected a short English description ending with a period");
+  const validVersion = (v) =>
+    typeof v === "string" && /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/.test(v);
+  if (!validVersion(version) || !validVersion(minAppVersion))
+    throw Error("Expected x.y.z for version and minAppVersion");
+  if (isDesktopOnly !== false) throw Error("Penvoryn requires mobile support");
+  const entry = lock?.packages?.[""];
+  for (const meta of [pkg, lock, entry])
+    if (meta?.name !== id || meta.version !== version)
+      throw Error("Package or lockfile identity differs from manifest");
+  if (
+    pkg.devDependencies?.obsidian !== minAppVersion ||
+    lock.packages["node_modules/obsidian"]?.version !== minAppVersion ||
+    !isDeepStrictEqual(pkg.devDependencies, entry.devDependencies) ||
+    !isDeepStrictEqual(pkg.dependencies, entry.dependencies)
+  )
+    throw Error("Check dependency lock and minimum Obsidian version");
+}
+
+export async function readReleaseManifest(content = new Map()) {
+  const metadata = [];
+  for (const name of ["manifest.json", "package.json", "package-lock.json"]) {
+    const bytes = content.get(name) ?? (await checked(name));
+    try {
+      metadata.push(JSON.parse(bytes));
+    } catch {
+      throw Error("Invalid JSON in " + name);
+    }
+  }
+  validateManifest(...metadata);
+  return metadata[0];
+}
+
+// A version-only change must also invalidate an older main.js. The verifier
+// recompiles in memory so it never repairs (and thereby hides) a mixed kit.
+export async function compileBundle({ id, version }) {
+  const license = await readFile(
+    join(root, "node_modules/@noble/hashes/LICENSE"),
+    "utf8",
+  );
+  const result = await build({
+    absWorkingDir: root,
+    entryPoints: ["src/main.ts"],
+    platform: "browser",
+    target: "es2021",
+    format: "cjs",
+    bundle: true,
+    external: ["obsidian"],
+    metafile: true,
+    outfile: "main.js",
+    write: false,
+    legalComments: "inline",
+    banner: {
+      js:
+        "/*! " +
+        id +
+        " " +
+        version +
+        " */\n/*! @noble/hashes\n" +
+        license +
+        "\n*/",
+    },
+  });
+  for (const input of Object.keys(result.metafile.inputs))
+    if (
+      !(input.startsWith("src/") && allowed.includes(input)) &&
+      !input.startsWith("node_modules/@noble/hashes/")
+    )
+      throw Error("Unexpected bundle input");
+  for (const output of Object.values(result.metafile.outputs))
+    if (output.imports.some((ref) => ref.path !== "obsidian"))
+      throw Error("Unexpected external import");
+  if (result.outputFiles.length !== 1) throw Error("Expected a single bundle");
+  const bytes = Buffer.from(result.outputFiles[0].contents);
+  checkText("main.js", bytes.toString("utf8"));
+  return bytes;
+}
+
+export async function verifyBundle(manifest, bytes) {
+  if (!bytes.equals(await compileBundle(manifest)))
+    throw Error("Release main.js differs from the current source build");
+}
+
+export async function verifyRelease() {
   const source = await readdir(join(root, "src"), {
     recursive: true,
     withFileTypes: true,
@@ -131,8 +253,23 @@ export async function verifyRelease(id) {
   }
   const content = new Map();
   for (const name of allowed) content.set(name, await checked(name));
-  for (const name of ["main.js", "manifest.json", "styles.css"])
-    await checked("dist/" + id + "/" + name);
+  const manifest = await readReleaseManifest(content);
+  const { id } = manifest;
+  const dist = join(root, "dist", id);
+  const assets = ["main.js", "manifest.json", "styles.css"];
+  if (
+    (await realpath(dist)) !== dist ||
+    !isDeepStrictEqual((await readdir(dist)).sort(), assets)
+  )
+    throw Error(
+      "Expected exactly three release assets in the plugin directory",
+    );
+  for (const name of assets) {
+    const bytes = await checked("dist/" + id + "/" + name);
+    if (name === "main.js") await verifyBundle(manifest, bytes);
+    else if (!bytes.length || !bytes.equals(content.get(name)))
+      throw Error("Missing or stale release asset: " + name);
+  }
   if ((await readdir(root)).includes("android-demo"))
     for (const note of ["ANDROID-START.md", "START.md", "Sample/Note.md"])
       await checked("android-demo/" + note);
@@ -148,13 +285,8 @@ if (
   process.argv[1] &&
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
-  const { id, version } = JSON.parse(await checked("manifest.json"));
-  if (
-    id !== "qingzhu-netdisk-private-7c41d8" ||
-    !/^\d+\.\d+\.\d+$/.test(version)
-  )
-    throw Error("Invalid release");
-  const files = await verifyRelease(id);
+  const files = await verifyRelease();
+  const { version } = JSON.parse(files.get("manifest.json"));
   const dist = join(root, "dist");
   if ((await realpath(dist)) !== dist)
     throw Error("Unexpected distribution directory");

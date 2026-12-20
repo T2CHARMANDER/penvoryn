@@ -1,7 +1,7 @@
 {
-  "name": "qingzhu-netdisk-private-7c41d8",
+  "name": "penvoryn",
   "private": true,
-  "version": "0.8.38",
+  "version": "0.8.39",
   "scripts": {
     "check": "tsc --noEmit",
     "format": "prettier --write src tests scripts styles.css manifest.json package.json tsconfig.json",

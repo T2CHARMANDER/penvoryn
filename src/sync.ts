@@ -139,6 +139,10 @@ export function bind(id: string, device: string, name: string): Binding {
   };
 }
 const key = "baidu-vault-sync-binding-v1";
+// Even a damaged or newer record must not be treated as an empty vault.
+export function hasBinding(app: App) {
+  return app.loadLocalStorage(key) != null;
+}
 // Same per-vault slot, disjoint schemas: a crash cannot activate both modes.
 // Older clients reject v2 rather than starting their automatic sync engine.
 export type UploadBinding = {

@@ -2,7 +2,13 @@ const test = require("node:test"),
   assert = require("node:assert/strict"),
   vm = require("node:vm");
 const { readFileSync } = require("node:fs");
+const release = require("../manifest.json");
+const bindingKey = "baidu-vault-sync-binding-v1";
+const instanceKey = "baidu-vault-sync-instance-v1";
+const retentionKey = "baidu-vault-sync-retention-v1";
 const {
+  privateId,
+  packaged,
   fake,
   Drive,
   Http,
@@ -41,9 +47,43 @@ async function fixture(deadline, peer) {
     });
   if (!peer?.api) await drive.initialize("automation");
   const channel = await drive.channel(peer?.id ?? id, !peer?.api);
-  let state = bind(peer?.id ?? id, id, "automation");
-  if (peer?.restart) state = JSON.parse(JSON.stringify(peer.restart.state));
-  else state.auto = true;
+  const manifest = peer?.kit?.manifest ?? release;
+  v.adapter.read = async (path) => {
+    assert.equal(path, v.configDir + "/community-plugins.json");
+    return JSON.stringify([manifest.id]);
+  };
+  // Obsidian scopes local storage to the vault, not the plugin folder.
+  // A device ID and the vault's secret-slot UUID need not be the same.
+  const local = peer?.restart?.local
+    ? new Map(JSON.parse(JSON.stringify([...peer.restart.local])))
+    : new Map([
+        [instanceKey, uuid()],
+        [
+          bindingKey,
+          peer?.restart?.state ?? {
+            ...bind(peer?.id ?? id, id, "automation"),
+            auto: true,
+          },
+        ],
+      ]);
+  const slot = "baidu-vault-sync-private-v1-" + local.get(instanceKey);
+  const secrets =
+    peer?.restart?.secrets ??
+    new Map([
+      [
+        slot,
+        JSON.stringify({
+          key: "fake-key",
+          secret: "fake-secret",
+          root: api.root,
+          id,
+          access: "fake-access",
+          refresh: "refresh",
+          expires: (peer?.clock ?? Date).now() + 30 * 86400000,
+          owner: "11",
+        }),
+      ],
+    ]);
   let timer, periodic, daily;
   const events = {},
     doc = { hidden: false },
@@ -100,11 +140,9 @@ async function fixture(deadline, peer) {
   };
   const bundle = { exports: {} };
   vm.runInNewContext(
-    peer?.code ??
-      readFileSync(
-        "dist/" + require("../manifest.json").id + "/main.js",
-        "utf8",
-      ),
+    peer?.kit?.code ??
+      peer?.code ??
+      readFileSync("dist/" + release.id + "/main.js", "utf8"),
     {
       module: bundle,
       Date: peer?.clock ?? Date,
@@ -131,23 +169,14 @@ async function fixture(deadline, peer) {
         events[e] = fn;
       },
     },
-    loadLocalStorage: (k) =>
-      k.includes("binding") ? state : k.includes("instance") ? id : null,
+    loadLocalStorage: (k) => local.get(k) ?? null,
     saveLocalStorage(k, s) {
-      state = s;
+      if (s == null) local.delete(k);
+      else local.set(k, s);
     },
     secretStorage: {
-      getSecret: () =>
-        JSON.stringify({
-          key: "fake-key",
-          secret: "fake-secret",
-          root: api.root,
-          id,
-          access: "fake-access",
-          refresh: "refresh",
-          expires: (peer?.clock ?? Date).now() + 300000,
-          owner: "11",
-        }),
+      getSecret: (key) => secrets.get(key) ?? null,
+      setSecret: (key, value) => secrets.set(key, value),
     },
   };
   v.on = (e, fn) => {
@@ -155,11 +184,15 @@ async function fixture(deadline, peer) {
   };
   const plugin = new bundle.exports.default();
   plugin.app = app;
+  plugin.manifest = manifest;
   plugin.onload();
   return {
     api,
     id,
     v,
+    local,
+    secrets,
+    slot,
     channel,
     plugin,
     host,
@@ -173,10 +206,16 @@ async function fixture(deadline, peer) {
       return timer;
     },
     get state() {
-      return state;
+      return local.get(bindingKey);
     },
     async establish() {
-      state = await apply(await scan(v, channel, state, () => {}), () => {});
+      local.set(
+        bindingKey,
+        await apply(
+          await scan(v, channel, local.get(bindingKey), () => {}),
+          () => {},
+        ),
+      );
     },
     async fireTimer() {
       peer?.clock?.advance?.(timer.ms);
@@ -236,25 +275,14 @@ test("scope: invalid legacy exclusion blocks automatic network calls once warned
   assert.match(c.state.last, /上传 0，下载 0.*排除或超限 1/);
   c.plugin.onunload();
 });
-if (process.env.QINGZHU_CHECK_0810 === "1")
+const kit0810 =
+  process.env.QINGZHU_CHECK_0810 === "1" ? packaged("0.8.10") : undefined;
+if (kit0810)
   test("Android package upgrade 0.8.10: keep binding and rules, publish offline edit once and fetch peer attachment", async () => {
     const pc = await fixture();
     await pc.establish();
-    const read = (name) =>
-      require("node:child_process").execFileSync(
-        "tar",
-        [
-          "-xOf",
-          "dist/Qingzhu-Android-Upgrade-0.8.10.zip",
-          ".obsidian/plugins/" + require("../manifest.json").id + "/" + name,
-        ],
-        { windowsHide: true, encoding: "utf8" },
-      );
-    const manifest = JSON.parse(read("manifest.json"));
-    assert.equal(manifest.version, "0.8.10");
-    assert.equal(manifest.id, require("../manifest.json").id);
-    const remote = { api: pc.api, id: pc.id };
-    const old = await fixture(undefined, { ...remote, code: read("main.js") });
+    const remote = { api: pc.api, id: pc.id, mobile: true };
+    const old = await fixture(undefined, { ...remote, kit: kit0810 });
     await old.establish();
     old.state.exclude = "local";
     old.state.attachments = true;
@@ -304,27 +332,113 @@ if (process.env.QINGZHU_CHECK_0810 === "1")
     pc.plugin.onunload();
   });
 if (process.env.QINGZHU_UPGRADE_REPLAY === "1") {
-  const bundle = (version) => {
-    const read = (name) =>
-      require("node:child_process").execFileSync(
-        "tar",
-        [
-          "-xOf",
-          (Number(version.split(".")[2]) < 38 && version.startsWith("0.8.")
-            ? "dist/Qingzhu-Android-Upgrade-"
-            : "dist/Penvoryn-Upgrade-") +
-            version +
-            ".zip",
-          ".obsidian/plugins/" + require("../manifest.json").id + "/" + name,
-        ],
-        { windowsHide: true, encoding: "utf8" },
-      );
-    const meta = JSON.parse(read("manifest.json"));
-    assert.equal(meta.version, version);
-    assert.equal(meta.id, require("../manifest.json").id);
-    return read("main.js");
-  };
-  const current = bundle(require("../manifest.json").version);
+  const current = packaged(release.version);
+  assert.equal(current.manifest.id, "penvoryn");
+  assert.deepEqual(current.manifest, release);
+  const previous = packaged("0.8.38");
+  for (const mobile of [false, true]) {
+    test(
+      "cross-ID offline upgrade and rollback: same vault, credentials and history, mobile=" +
+        mobile,
+      async () => {
+        const pc = await fixture();
+        await pc.establish();
+        const remote = {
+          api: pc.api,
+          id: pc.id,
+          mobile,
+          connection: mobileLink("wifi"),
+        };
+        const old = await fixture(undefined, { ...remote, kit: previous });
+        await old.establish();
+        Object.assign(old.state, {
+          exclude: "local",
+          attachments: true,
+          network: "wifi",
+        });
+        old.local.set(retentionKey, { count: 2, days: 45 });
+        const original = new Map(old.secrets);
+        const check = async (device) => {
+          const keys = new Set();
+          const read = device.plugin.app.loadLocalStorage;
+          device.plugin.app.loadLocalStorage = (key) => {
+            keys.add(key);
+            return read(key);
+          };
+          await device.fireTimer();
+          assert.deepEqual(device.errors, []);
+          assert.deepEqual(
+            keys,
+            new Set([bindingKey, instanceKey, retentionKey]),
+          );
+          assert.equal(device.slot, old.slot);
+          assert.deepEqual(device.secrets, original);
+          assert.deepEqual(
+            device.local.get(retentionKey),
+            old.local.get(retentionKey),
+          );
+          for (const k of [
+            "id",
+            "device",
+            "mode",
+            "exclude",
+            "auto",
+            "ready",
+            "controlled",
+            "attachments",
+            "network",
+          ])
+            assert.equal(device.state[k], old.state[k], k);
+        };
+        await editNote(pc, "peer");
+        await pc.fireTimer();
+        await check(old);
+        assert.equal(noteOf(old), "peer");
+        const [history] = await entries(old.v);
+        assert(history);
+        old.nav.onLine = false;
+        await editNote(old, "offline");
+        await old.v.createBinary("local/skip.md", utf8("excluded").buffer);
+        await old.fireTimer();
+        old.plugin.onunload();
+
+        const upgraded = await fixture(undefined, {
+          ...remote,
+          kit: current,
+          restart: old,
+        });
+        await check(upgraded);
+        assert.match(upgraded.state.last, /上传 1，下载 0，待处理 0/);
+        await pc.plugin.automatic();
+        assert.equal(noteOf(pc), "offline");
+        assert(!pc.v.getFileByPath("local/skip.md"));
+        await editNote(pc, "after upgrade");
+        await pc.fireTimer();
+        await upgraded.plugin.automatic();
+        assert.equal(noteOf(upgraded), "after upgrade");
+        assert.deepEqual(
+          (await readHistory(upgraded.v, history)).data,
+          utf8("a").buffer,
+        );
+        upgraded.plugin.onunload();
+
+        const writes = pc.api.uploads.length;
+        const rollback = await fixture(undefined, {
+          ...remote,
+          kit: previous,
+          restart: upgraded,
+        });
+        await check(rollback);
+        assert.match(rollback.state.last, /上传 0，下载 0，待处理 0/);
+        assert.equal(noteOf(rollback), "after upgrade");
+        assert.equal((await entries(rollback.v)).length, 2);
+        assert.equal(pc.api.uploads.length, writes);
+        assert.equal((await pc.channel.list()).length, 4);
+        rollback.plugin.onunload();
+        pc.plugin.onunload();
+      },
+    );
+  }
   for (const version of [
     "0.8.19",
     "0.8.20",
@@ -345,14 +459,15 @@ if (process.env.QINGZHU_UPGRADE_REPLAY === "1") {
     "0.8.35",
     "0.8.36",
     "0.8.37",
+    "0.8.38",
   ]) {
-    const code = bundle(version);
+    const kit = version === "0.8.38" ? previous : packaged(version);
     for (const phase of ["before index", "lost response", "peer edited"]) {
       test("upgrade replay " + version + ": " + phase, async () => {
         const pc = await fixture();
         await pc.establish();
-        const remote = { api: pc.api, id: pc.id };
-        const old = await fixture(undefined, { ...remote, code });
+        const remote = { api: pc.api, id: pc.id, mobile: true };
+        const old = await fixture(undefined, { ...remote, kit });
         await old.establish();
         await old.v.process(old.v.getFileByPath("Test.md"), () => "phone");
         const send = pc.api.send;
@@ -391,7 +506,7 @@ if (process.env.QINGZHU_UPGRADE_REPLAY === "1") {
         for (let turn = 0; turn < 2; turn++) {
           const next = await fixture(undefined, {
             ...remote,
-            code: current,
+            kit: current,
             restart,
           });
           await next.fireTimer();
@@ -610,7 +725,7 @@ test("mobile data: a token already rotated is stored, but no new request after l
   await c.establish();
   c.state.network = "wifi";
   const storage = c.plugin.app.secretStorage;
-  let secret = { ...JSON.parse(storage.getSecret()), expires: 1 };
+  let secret = { ...JSON.parse(storage.getSecret(c.slot)), expires: 1 };
   storage.getSecret = () => JSON.stringify(secret);
   storage.setSecret = (_, v) => {
     secret = JSON.parse(v);
@@ -777,7 +892,7 @@ test("pace: expired login, pending write and push-only never launch probes", asy
   await tick();
   delete c.state.pending;
   const store = c.plugin.app.secretStorage;
-  const session = JSON.parse(store.getSecret());
+  const session = JSON.parse(store.getSecret(c.slot));
   store.getSecret = () => JSON.stringify({ ...session, expires: 1 });
   await tick();
   assert.equal(c.api.calls.length, 0);
@@ -1021,20 +1136,11 @@ test("trio: three offline edits need two reviewed resolutions and converge witho
 test("two bundled hosts: automatic round trip after a lost reply and a same-size edit", async () => {
   const pc = await fixture();
   await pc.establish();
-  let code;
-  if (process.env.QINGZHU_CHECK_0810 === "1") {
-    const read = (name) =>
-      require("node:child_process").execFileSync(
-        "tar",
-        ["-xOf", ".runtime/pre0811-PC.zip", name],
-        { windowsHide: true, encoding: "utf8" },
-      );
-    const manifest = JSON.parse(read("manifest.json"));
-    assert.equal(manifest.version, "0.8.10");
-    assert.equal(manifest.id, require("../manifest.json").id);
-    code = read("main.js");
-  }
-  const peer = await fixture(undefined, { api: pc.api, id: pc.id, code });
+  const peer = await fixture(undefined, {
+    api: pc.api,
+    id: pc.id,
+    kit: kit0810,
+  });
   await peer.establish();
   const edit = async (device, value) => {
     const file = device.v.getFileByPath("Test.md");
@@ -1459,11 +1565,32 @@ test("bad baseline: duplicate path must not publish an offline edit over a newer
   plugin.onunload();
 });
 
+test("cross-ID: a credential for another device is not refreshed or replaced", async () => {
+  const c = await fixture();
+  await c.establish();
+  const store = c.plugin.app.secretStorage;
+  const session = JSON.parse(store.getSecret(c.slot));
+  const differentDevice = uuid();
+  store.getSecret = () =>
+    JSON.stringify({ ...session, id: differentDevice, expires: 1 });
+  let writes = 0;
+  store.setSecret = () => {
+    writes++;
+  };
+  c.api.calls.length = 0;
+  const before = structuredClone(c.state);
+  await c.plugin.automatic();
+  assert.match(c.errors.join(" "), /原绑定设备不符/);
+  assert.equal(c.api.calls.length, 0);
+  assert.equal(writes, 0);
+  assert.deepEqual(structuredClone(c.state), before);
+  c.plugin.onunload();
+});
 test("blocked auto: invalid refresh grant is not replayed or leaked", async () => {
   const c = await fixture();
   await c.establish();
   const store = c.plugin.app.secretStorage;
-  const session = JSON.parse(store.getSecret());
+  const session = JSON.parse(store.getSecret(c.slot));
   store.getSecret = () => JSON.stringify({ ...session, expires: 1 });
   let calls = 0;
   c.api.send = async () => {
@@ -1880,24 +2007,37 @@ test("stalled automatic download releases the lock; late reply cannot replay ove
 test("automatic sync blocks a second active plugin or unreadable plugin list before credentials and network", async () => {
   const c = await fixture();
   await c.establish();
+  await editNote(c, "held");
   const before = c.api.calls.length;
+  const local = JSON.stringify([...c.local]);
   const read = c.v.adapter.read,
     secret = c.plugin.app.secretStorage.getSecret;
   let reads = 0;
-  c.plugin.app.secretStorage.getSecret = () => {
+  c.plugin.app.secretStorage.getSecret = (key) => {
     reads++;
-    return secret();
+    return secret(key);
   };
-  for (const raw of ['["baidu-vault-sync"]', "{}", "invalid"]) {
+  for (const raw of [
+    JSON.stringify([release.id, privateId]),
+    JSON.stringify(["baidu-vault-sync", release.id]),
+    "{}",
+    "invalid",
+  ]) {
     c.v.adapter.read = async () => raw;
     await c.plugin.automatic();
     assert.match(c.errors.at(-1), /Penvoryn 已暂停/);
+    assert.equal(JSON.stringify([...c.local]), local);
+    assert.equal(noteOf(c), "held");
   }
   assert.equal(reads, 0);
   assert.equal(c.api.calls.length, before);
   c.v.adapter.read = read;
   await c.plugin.automatic();
   assert(c.api.calls.length > before);
+  assert.match(c.state.last, /上传 1，下载 0/);
+  await c.plugin.automatic();
+  assert.equal((await c.channel.list()).length, 2);
+  c.plugin.onunload();
 });
 test("automatic throttle respects edit storms, foreground and a fresh scan after cooldown", async () => {
   const ctx = await fixture();
@@ -2843,22 +2983,17 @@ for (const early of [false, true]) {
   );
 }
 
+const kit0819 =
+  process.env.QINGZHU_CHECK_0819 === "1" ? packaged("0.8.19") : undefined;
 async function controlledPair() {
   const pc = await fixture();
   await pc.establish();
-  const code =
-    process.env.QINGZHU_CHECK_0819 === "1"
-      ? require("node:child_process").execFileSync(
-          "tar",
-          [
-            "-xOf",
-            "dist/Qingzhu-Android-Upgrade-0.8.19.zip",
-            ".obsidian/plugins/" + require("../manifest.json").id + "/main.js",
-          ],
-          { windowsHide: true, encoding: "utf8" },
-        )
-      : undefined;
-  const phone = await fixture(undefined, { api: pc.api, id: pc.id, code });
+  const phone = await fixture(undefined, {
+    api: pc.api,
+    id: pc.id,
+    kit: kit0819,
+    mobile: true,
+  });
   await phone.establish();
   return { pc, phone };
 }
