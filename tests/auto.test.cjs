@@ -90,6 +90,7 @@ async function fixture(deadline, peer) {
     nav = { onLine: true, connection: peer?.connection },
     errors = [];
   const win = {
+    document: doc,
     clearTimeout() {
       timer = undefined;
     },
@@ -149,6 +150,7 @@ async function fixture(deadline, peer) {
       require: () => host,
       window: win,
       document: doc,
+      activeDocument: doc,
       navigator: nav,
       TextEncoder,
       TextDecoder,
@@ -275,6 +277,37 @@ test("scope: invalid legacy exclusion blocks automatic network calls once warned
   assert.match(c.state.last, /上传 0，下载 0.*排除或超限 1/);
   c.plugin.onunload();
 });
+test("auto: changing configuration during precreate stops the next request and preserves the baseline", async () => {
+  const c = await fixture();
+  await c.establish();
+  const before = JSON.stringify(c.state.base);
+  const original = c.v.configDir;
+  await c.v.process(c.v.getFileByPath("Test.md"), () => "changed");
+  const send = c.api.send;
+  let cut;
+  c.api.send = async (req) => {
+    const response = await send(req);
+    if (
+      cut === undefined &&
+      new URL(req.url).searchParams.get("method") === "precreate"
+    ) {
+      cut = c.api.calls.length;
+      c.v.configDir = "NewConfig";
+    }
+    return response;
+  };
+  await c.plugin.automatic();
+  assert.ok(cut);
+  assert.equal(c.api.calls.length, cut);
+  assert.equal(JSON.stringify(c.state.base), before);
+  assert.match(c.errors.join(" "), /配置目录/);
+  c.v.configDir = original;
+  await c.plugin.automatic();
+  assert.match(c.state.last, /上传 1/);
+  await c.plugin.automatic();
+  assert.match(c.state.last, /上传 0，下载 0/);
+  c.plugin.onunload();
+});
 const kit0810 =
   process.env.QINGZHU_CHECK_0810 === "1" ? packaged("0.8.10") : undefined;
 if (kit0810)
@@ -335,109 +368,119 @@ if (process.env.QINGZHU_UPGRADE_REPLAY === "1") {
   const current = packaged(release.version);
   assert.equal(current.manifest.id, "penvoryn");
   assert.deepEqual(current.manifest, release);
-  const previous = packaged("0.8.38");
-  for (const mobile of [false, true]) {
-    test(
-      "cross-ID offline upgrade and rollback: same vault, credentials and history, mobile=" +
-        mobile,
-      async () => {
-        const pc = await fixture();
-        await pc.establish();
-        const remote = {
-          api: pc.api,
-          id: pc.id,
+  for (const oldVersion of [
+    "0.8.35",
+    "0.8.38",
+    "0.8.39",
+    "0.8.40",
+    "0.8.41",
+    "0.8.42",
+  ]) {
+    const previous = packaged(oldVersion);
+    for (const mobile of [false, true]) {
+      test(
+        oldVersion +
+          " offline upgrade and rollback: same vault, credentials and history, mobile=" +
           mobile,
-          connection: mobileLink("wifi"),
-        };
-        const old = await fixture(undefined, { ...remote, kit: previous });
-        await old.establish();
-        Object.assign(old.state, {
-          exclude: "local",
-          attachments: true,
-          network: "wifi",
-        });
-        old.local.set(retentionKey, { count: 2, days: 45 });
-        const original = new Map(old.secrets);
-        const check = async (device) => {
-          const keys = new Set();
-          const read = device.plugin.app.loadLocalStorage;
-          device.plugin.app.loadLocalStorage = (key) => {
-            keys.add(key);
-            return read(key);
+        async () => {
+          const pc = await fixture();
+          await pc.establish();
+          const remote = {
+            api: pc.api,
+            id: pc.id,
+            mobile,
+            connection: mobileLink("wifi"),
           };
-          await device.fireTimer();
-          assert.deepEqual(device.errors, []);
-          assert.deepEqual(
-            keys,
-            new Set([bindingKey, instanceKey, retentionKey]),
-          );
-          assert.equal(device.slot, old.slot);
-          assert.deepEqual(device.secrets, original);
-          assert.deepEqual(
-            device.local.get(retentionKey),
-            old.local.get(retentionKey),
-          );
-          for (const k of [
-            "id",
-            "device",
-            "mode",
-            "exclude",
-            "auto",
-            "ready",
-            "controlled",
-            "attachments",
-            "network",
-          ])
-            assert.equal(device.state[k], old.state[k], k);
-        };
-        await editNote(pc, "peer");
-        await pc.fireTimer();
-        await check(old);
-        assert.equal(noteOf(old), "peer");
-        const [history] = await entries(old.v);
-        assert(history);
-        old.nav.onLine = false;
-        await editNote(old, "offline");
-        await old.v.createBinary("local/skip.md", utf8("excluded").buffer);
-        await old.fireTimer();
-        old.plugin.onunload();
+          const old = await fixture(undefined, { ...remote, kit: previous });
+          await old.establish();
+          Object.assign(old.state, {
+            exclude: "local",
+            attachments: true,
+            network: "wifi",
+          });
+          old.local.set(retentionKey, { count: 2, days: 45 });
+          const original = new Map(old.secrets);
+          const check = async (device) => {
+            const keys = new Set();
+            const read = device.plugin.app.loadLocalStorage;
+            device.plugin.app.loadLocalStorage = (key) => {
+              keys.add(key);
+              return read(key);
+            };
+            await device.fireTimer();
+            assert.deepEqual(device.errors, []);
+            assert.deepEqual(
+              keys,
+              new Set([bindingKey, instanceKey, retentionKey]),
+            );
+            assert.equal(device.slot, old.slot);
+            assert.deepEqual(device.secrets, original);
+            assert.deepEqual(
+              device.local.get(retentionKey),
+              old.local.get(retentionKey),
+            );
+            for (const k of [
+              "id",
+              "device",
+              "mode",
+              "exclude",
+              "auto",
+              "ready",
+              "controlled",
+              "attachments",
+              "network",
+            ])
+              assert.equal(device.state[k], old.state[k], k);
+          };
+          await editNote(pc, "peer");
+          await pc.fireTimer();
+          await check(old);
+          assert.equal(noteOf(old), "peer");
+          const [history] = await entries(old.v);
+          assert(history);
+          old.nav.onLine = false;
+          await editNote(old, "offline");
+          await old.v.createBinary("local/skip.md", utf8("excluded").buffer);
+          await old.fireTimer();
+          old.plugin.onunload();
 
-        const upgraded = await fixture(undefined, {
-          ...remote,
-          kit: current,
-          restart: old,
-        });
-        await check(upgraded);
-        assert.match(upgraded.state.last, /上传 1，下载 0，待处理 0/);
-        await pc.plugin.automatic();
-        assert.equal(noteOf(pc), "offline");
-        assert(!pc.v.getFileByPath("local/skip.md"));
-        await editNote(pc, "after upgrade");
-        await pc.fireTimer();
-        await upgraded.plugin.automatic();
-        assert.equal(noteOf(upgraded), "after upgrade");
-        assert.deepEqual(
-          (await readHistory(upgraded.v, history)).data,
-          utf8("a").buffer,
-        );
-        upgraded.plugin.onunload();
+          const upgraded = await fixture(undefined, {
+            ...remote,
+            kit: current,
+            restart: old,
+          });
+          await check(upgraded);
+          assert.match(upgraded.state.last, /上传 1，下载 0，待处理 0/);
+          await pc.plugin.automatic();
+          assert.equal(noteOf(pc), "offline");
+          assert(!pc.v.getFileByPath("local/skip.md"));
+          await editNote(pc, "after upgrade");
+          await pc.fireTimer();
+          await upgraded.plugin.automatic();
+          assert.equal(noteOf(upgraded), "after upgrade");
+          assert.deepEqual(
+            (await readHistory(upgraded.v, history)).data,
+            utf8("a").buffer,
+          );
+          upgraded.plugin.onunload();
 
-        const writes = pc.api.uploads.length;
-        const rollback = await fixture(undefined, {
-          ...remote,
-          kit: previous,
-          restart: upgraded,
-        });
-        await check(rollback);
-        assert.match(rollback.state.last, /上传 0，下载 0，待处理 0/);
-        assert.equal(noteOf(rollback), "after upgrade");
-        assert.equal((await entries(rollback.v)).length, 2);
-        assert.equal(pc.api.uploads.length, writes);
-        assert.equal((await pc.channel.list()).length, 4);
-        rollback.plugin.onunload();
-        pc.plugin.onunload();
-      },
-    );
+          const writes = pc.api.uploads.length;
+          const rollback = await fixture(undefined, {
+            ...remote,
+            kit: previous,
+            restart: upgraded,
+          });
+          await check(rollback);
+          assert.match(rollback.state.last, /上传 0，下载 0，待处理 0/);
+          assert.equal(noteOf(rollback), "after upgrade");
+          assert.equal((await entries(rollback.v)).length, 2);
+          assert.equal(pc.api.uploads.length, writes);
+          assert.equal((await pc.channel.list()).length, 4);
+          rollback.plugin.onunload();
+          pc.plugin.onunload();
+        },
+      );
+    }
   }
   for (const version of [
     "0.8.19",
@@ -460,8 +503,12 @@ if (process.env.QINGZHU_UPGRADE_REPLAY === "1") {
     "0.8.36",
     "0.8.37",
     "0.8.38",
+    "0.8.39",
+    "0.8.40",
+    "0.8.41",
+    "0.8.42",
   ]) {
-    const kit = version === "0.8.38" ? previous : packaged(version);
+    const kit = packaged(version);
     for (const phase of ["before index", "lost response", "peer edited"]) {
       test("upgrade replay " + version + ": " + phase, async () => {
         const pc = await fixture();
@@ -2203,14 +2250,14 @@ test("network hint: reconnect while center is open defers work until close", asy
 
 async function changedImage(clock) {
   const c = await fixture(undefined, { clock });
-  const path = "Sample/BVS-060.svg";
+  const path = "Sample/preview.svg";
   const img = { src: "app://local/image.svg?old" };
   let current = path;
   c.v.getResourcePath = () => "app://local/image.svg?new";
   c.state.attachments = true;
   await c.v.createFolder("Sample");
   const svg = (s) => utf8("<svg>" + s.padEnd(202) + "</svg>").buffer;
-  await c.v.createBinary(path, svg("PC-081-B-6382"));
+  await c.v.createBinary(path, svg("fixture-old-1"));
   await c.establish();
   await c.plugin.automatic();
   c.plugin.app.workspace.getActiveViewOfType = () => ({
@@ -2218,7 +2265,7 @@ async function changedImage(clock) {
     getViewType: () => "image",
     contentEl: { querySelector: () => img },
   });
-  const pc = vault({ "Test.md": "a", [path]: svg("PC-085-C-7426") });
+  const pc = vault({ "Test.md": "a", [path]: svg("fixture-new-2") });
   await apply(await scan(pc, c.channel, c.state, () => {}), () => {});
   return { c, img, path, leave: () => (current = "Other.svg") };
 }
@@ -2346,7 +2393,7 @@ test("missed online event: periodic scan downloads an equal-size SVG and refresh
   assert.match(c.state.last, /下载 1/);
   const data = c.v.getFileByPath(path).data;
   assert.equal(data.byteLength, 213);
-  assert.match(new TextDecoder().decode(data), /PC-085-C-7426/);
+  assert.match(new TextDecoder().decode(data), /fixture-new-2/);
   assert.match(img.src, /^data:image\/svg\+xml;base64,/);
   assert.deepEqual(
     Buffer.from(img.src.split(",")[1], "base64"),
@@ -2368,7 +2415,7 @@ test("already synced: a stale Android preview is repaired on an idle pass withou
   await c.plugin.automatic();
   assert.match(c.state.last, /下载 1/);
   const uploads = c.api.uploads.length;
-  const old = "http://localhost/_capacitor_file_/storage/Sample/BVS-060.svg";
+  const old = "http://localhost/_capacitor_file_/storage/Sample/preview.svg";
   c.v.getResourcePath = () => old + "?v=2";
   img.src = old + "?v=1";
   ws.getActiveViewOfType = getView;
@@ -2425,7 +2472,7 @@ async function conflictingImage() {
   const old = img.src;
   assert.match(old, /^data:/);
   const file = c.v.getFileByPath(path);
-  new Uint8Array(file.data).set(utf8("PC-088-F-3947"), 5);
+  new Uint8Array(file.data).set(utf8("fixture-alt-3"), 5);
   return { c, img, path, file, old };
 }
 test("conflicting image: local change invalidates the old loaded status", async () => {
@@ -2515,7 +2562,7 @@ test("conflicting image: choosing cloud restores verified status and protects th
   assert.doesNotMatch(c.plugin.autoStatus(c.id), /冲突/);
   assert.match(
     Buffer.from(img.src.split(",")[1], "base64").toString(),
-    /PC-085-C-7426/,
+    /fixture-new-2/,
   );
   const items = await entries(c.v);
   assert.equal(items.length, 1);
@@ -2568,7 +2615,7 @@ for (const mode of [
     if (mode !== "hidden") assert.match(c.state.last, /下载 1/);
     assert.match(
       new TextDecoder().decode(c.v.getFileByPath(path).data),
-      /PC-085-C-7426/,
+      /fixture-new-2/,
     );
     c.plugin.onunload();
   });
@@ -2600,7 +2647,7 @@ test("successive same-size updates repaint the same element only when content ch
   await c.plugin.automatic();
   assert.equal(writes, 0);
   const data = c.v.getFileByPath(path).data.slice(0);
-  new Uint8Array(data).set(utf8("PC-086-D-9153"), 5);
+  new Uint8Array(data).set(utf8("fixture-alt-4"), 5);
   const pc = vault({ "Test.md": "a", [path]: data });
   await apply(await scan(pc, c.channel, c.state, () => {}), () => {});
   await c.plugin.automatic();

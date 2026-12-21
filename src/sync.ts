@@ -19,6 +19,7 @@ import {
   root,
   validPath,
   retryHistory,
+  pinHistory,
   protectedStage,
 } from "./history";
 import {
@@ -30,10 +31,13 @@ import {
   uuid,
   validId,
   json,
+  isList,
+  isRecord,
   type Report,
 } from "./core";
 
 type Channel = Awaited<ReturnType<Drive["channel"]>>;
+type TrashFile = (file: TFile) => Promise<boolean | void>;
 // Session-only. No timestamp shortcut for a changed head, a pending upload,
 // an explicit preview or an object that was invalidated during its read.
 export class Fingerprints {
@@ -154,19 +158,24 @@ export type UploadBinding = {
   last: string;
 };
 export function uploadBinding(app: App): UploadBinding | undefined {
-  const value = app.loadLocalStorage?.(key);
-  if (value?.v !== 2) return;
-  ensure(
+  return decodeUpload(app.loadLocalStorage?.(key));
+}
+function validUpload(value: Record<string, unknown>): value is UploadBinding {
+  return (
+    value.v === 2 &&
     value.purpose === "upload" &&
-      validId(value.device) &&
-      validId(value.id) &&
-      value.id !== value.device &&
-      typeof value.name === "string" &&
-      value.name.length > 0 &&
-      (value.last === "" || hashOk(value.last)) &&
-      Object.keys(value).length === 6,
-    "上传模式记录异常，已停止。",
+    validId(value.device) &&
+    validId(value.id) &&
+    value.id !== value.device &&
+    typeof value.name === "string" &&
+    value.name.length > 0 &&
+    (value.last === "" || hashOk(value.last)) &&
+    Object.keys(value).length === 6
   );
+}
+function decodeUpload(value: unknown) {
+  if (!isRecord(value) || value.v !== 2) return;
+  ensure(validUpload(value), "上传模式记录异常，已停止。");
   return value;
 }
 export function saveUpload(
@@ -196,50 +205,79 @@ const sessionCache = new WeakMap<
 const recovery = new WeakMap<Binding, Map<string, Commit | null>>();
 const hashOk = (h: unknown) =>
   typeof h === "string" && /^[0-9a-f]{64}$/.test(h);
-export function loadBinding(app: App): Binding | undefined {
-  const s = app.loadLocalStorage?.(key);
-  if (s == null) return;
-  if (s.v === 2 && uploadBinding(app)) return;
-  ensure(
-    s.v === 1 &&
-      validId(s.id) &&
-      validId(s.device) &&
-      (s.drafts === undefined || validDrafts(s.drafts)) &&
-      (s.pending === undefined ||
-        (validId(s.pending?.rev) &&
-          Number.isSafeInteger(s.pending.time) &&
-          s.pending.time > 0 &&
-          hashOk(s.pending.signature))) &&
-      typeof s.name === "string" &&
-      typeof s.last === "string" &&
-      ["both", "push", "pull"].includes(s.mode) &&
-      (s.network === undefined ||
-        ["all", "notes", "wifi"].includes(s.network)) &&
-      typeof s.exclude === "string" &&
-      [s.attachments, s.ready, s.auto, s.controlled].every(
-        (x) => typeof x === "boolean",
-      ) &&
-      Array.isArray(s.base) &&
-      Array.isArray(s.cache) &&
-      s.cache.length <= 5000 &&
-      s.cache.every(
-        (entry: unknown) =>
-          Array.isArray(entry) && entry.length === 2 && hashOk(entry[0]),
-      ) &&
-      new Set(s.cache.map(([id]: [string, unknown]) => id)).size ===
-        s.cache.length &&
-      s.base.every(
-        (x: string[]) =>
-          Array.isArray(x) &&
-          x.length === 2 &&
-          typeof x[0] === "string" &&
-          hashOk(x[1]),
-      ) &&
-      new Map(s.base).size === s.base.length,
-    "绑定记录损坏，请在同步中心检查连接。",
+function validCommit(m: unknown): m is Commit {
+  return (
+    isRecord(m) &&
+    m.v === 1 &&
+    validId(m.vault) &&
+    validId(m.rev) &&
+    validId(m.device) &&
+    typeof m.time === "number" &&
+    Number.isSafeInteger(m.time) &&
+    isList(m.changes) &&
+    m.changes.length > 0 &&
+    m.changes.every(
+      (f) =>
+        isRecord(f) &&
+        typeof f.path === "string" &&
+        typeof f.size === "number" &&
+        Number.isSafeInteger(f.size) &&
+        f.size >= 0 &&
+        f.size <= MAX &&
+        (hashOk(f.hash) || (f.hash === null && f.size === 0)) &&
+        isList(f.parents) &&
+        f.parents.every(hashOk),
+    )
   );
-  if (s.cache.some(([, m]: [string, unknown]) => m === null)) {
-    const state: Binding = s;
+}
+function validBinding(s: unknown): s is Binding {
+  return (
+    isRecord(s) &&
+    s.v === 1 &&
+    validId(s.id) &&
+    validId(s.device) &&
+    (s.drafts === undefined || validDrafts(s.drafts)) &&
+    (s.pending === undefined ||
+      (isRecord(s.pending) &&
+        validId(s.pending.rev) &&
+        typeof s.pending.time === "number" &&
+        Number.isSafeInteger(s.pending.time) &&
+        s.pending.time > 0 &&
+        hashOk(s.pending.signature))) &&
+    typeof s.name === "string" &&
+    typeof s.last === "string" &&
+    (s.mode === "both" || s.mode === "push" || s.mode === "pull") &&
+    (s.network === undefined ||
+      s.network === "all" ||
+      s.network === "notes" ||
+      s.network === "wifi") &&
+    typeof s.exclude === "string" &&
+    [s.attachments, s.ready, s.auto, s.controlled].every(
+      (x) => typeof x === "boolean",
+    ) &&
+    isList(s.base) &&
+    isList(s.cache) &&
+    s.cache.length <= 5000 &&
+    s.cache.every(
+      (entry): entry is [string, Commit | null] =>
+        isList(entry) &&
+        entry.length === 2 &&
+        hashOk(entry[0]) &&
+        (entry[1] === null || validCommit(entry[1])),
+    ) &&
+    new Set(s.cache.map(([id]) => id)).size === s.cache.length &&
+    s.base.every(
+      (x): x is [string, string] =>
+        isList(x) && x.length === 2 && typeof x[0] === "string" && hashOk(x[1]),
+    ) &&
+    new Map(s.base).size === s.base.length
+  );
+}
+export function loadBinding(app: App): Binding | undefined {
+  const state: unknown = app.loadLocalStorage?.(key);
+  if (state == null || decodeUpload(state)) return;
+  ensure(validBinding(state), "绑定记录损坏，请在同步中心检查连接。");
+  if (state.cache.some(([, m]) => m === null)) {
     const session = sessionCache.get(app);
     const known =
       session && session.id === state.id && session.device === state.device
@@ -253,7 +291,7 @@ export function loadBinding(app: App): Binding | undefined {
     recovery.set(restored, known);
     return restored;
   }
-  return s;
+  return state;
 }
 export function saveBinding(app: App, s?: Binding) {
   if (s) ensure(!uploadBinding(app), "此库已切换为上传模式，禁止同步。");
@@ -326,7 +364,20 @@ function verifyFile(
   if (file.stat.size !== size || file.stat.mtime !== mtime)
     throw new LocalChange("操作期间文件已变化，请重新比较。");
 }
-type Plan = {
+// Never refresh this guard when a preview is applied or split into batches.
+// A new configuration directory can turn ordinary notes into protected files.
+type PinnedVault = {
+  vault: Vault;
+  checkConfig: () => void;
+};
+function scopedReport(checkConfig: () => void, report: Report): Report {
+  return (message) => {
+    checkConfig();
+    report(message);
+    checkConfig();
+  };
+}
+type Plan = PinnedVault & {
   rules: string;
   excludedPaths: string[];
   unmatchedLines: number[];
@@ -338,7 +389,6 @@ type Plan = {
   channel: Channel;
   ids: string[];
   cache: [string, Commit][];
-  vault: Vault;
   ignored: number;
   wifiSkipped: number;
   oversized: string[];
@@ -376,33 +426,16 @@ async function history(c: Channel, s: Binding, report: Report) {
   const paths = new Map<string, Map<string, Version>>();
   for (const id of ids) {
     report("检查远程版本 " + (cache.size + 1) + " / " + ids.length);
-    let m = known.get(id);
+    let m: unknown = known.get(id);
     if (!m || (await digest(utf8(JSON.stringify(m)).buffer)) !== id) {
       const raw = await c.entry(id);
       ensure((await digest(raw)) === id, "远程索引损坏。");
-      m = json(raw) as Commit;
+      m = json(raw);
     }
-    ensure(
-      m?.v === 1 &&
-        m.vault === s.id &&
-        validId(m.rev) &&
-        validId(m.device) &&
-        Number.isSafeInteger(m.time) &&
-        Array.isArray(m.changes) &&
-        m.changes.length > 0,
-    );
+    ensure(validCommit(m) && m.vault === s.id);
     cache.set(id, m);
     recovery.get(s)?.set(id, m);
     for (const f of m.changes) {
-      ensure(
-        typeof f?.path === "string" &&
-          Number.isSafeInteger(f.size) &&
-          f.size >= 0 &&
-          f.size <= MAX &&
-          (hashOk(f.hash) || (f.hash === null && f.size === 0)) &&
-          Array.isArray(f.parents) &&
-          f.parents.every(hashOk),
-      );
       const versions = paths.get(f.path) ?? new Map<string, Version>();
       ensure(!versions.has(id));
       versions.set(id, {
@@ -448,13 +481,19 @@ export async function fileVersions(
   path: string,
   report: Report,
 ) {
+  const checkConfig = pinHistory(vault);
   validPath(vault, path);
   ensure(
     (s.attachments || /\.md$/i.test(path)) &&
       !exclusions(s.exclude).matches(path),
     "文件不在当前同步范围内。",
   );
-  const { paths, ids, removed } = await history(channel, s, report);
+  const { paths, ids, removed } = await history(
+    channel,
+    s,
+    scopedReport(checkConfig, report),
+  );
+  checkConfig();
   const all = paths.get(path) ?? new Map<string, Version>();
   leaves(all);
   return {
@@ -462,7 +501,9 @@ export async function fileVersions(
       .filter((v) => v.hash !== null && !removed.has(v.id + ":" + path))
       .sort((a, b) => b.time - a.time),
     async check() {
+      checkConfig();
       ensure(equal(ids, await channel.list()), "云端已变化，请重新预览。");
+      checkConfig();
     },
   };
 }
@@ -476,14 +517,20 @@ export async function planResidue(
   now = Date.now(),
   offset = 0,
 ) {
+  const checkConfig = pinHistory(vault);
+  report = scopedReport(checkConfig, report);
   const drafts = s.drafts ?? [];
   ensure(validDrafts(drafts));
   ensure(Number.isSafeInteger(offset) && offset >= 0);
   const { ids, cache, paths } = await history(channel, s, report);
+  checkConfig();
   for (const versions of paths.values()) leaves(versions);
   const committed = new Set(cache.map(([, m]) => m.rev));
-  const check = async () =>
+  const check = async () => {
+    checkConfig();
     ensure(equal(ids, await channel.list()), "云端已变化，请重新预览。");
+    checkConfig();
+  };
   const candidates: {
     rev: string;
     path: string;
@@ -549,10 +596,14 @@ export async function planResidue(
         "请确认清理范围或重新预览。",
       );
       used = true;
+      const active = () => {
+        guard();
+        checkConfig();
+      };
       let remaining = drafts;
       let deleted = 0;
       for (const item of candidates) {
-        guard();
+        active();
         await check();
         const { rev, path, size, hash, number } = item;
         ensure(
@@ -560,9 +611,17 @@ export async function planResidue(
           "文件已变化，请重新预览。",
         );
         await check();
-        guard();
+        active();
         if (number !== null) {
-          await channel.removeOld(rev, path, number, guard, check, item, check);
+          await channel.removeOld(
+            rev,
+            path,
+            number,
+            active,
+            check,
+            item,
+            check,
+          );
           deleted++;
         } else {
           ensure(
@@ -579,8 +638,9 @@ export async function planResidue(
             if (files.length) next.push(await draft(s, rev, d.retired, files));
           }
         }
-        guard();
+        active();
         save({ ...s, drafts: next });
+        checkConfig();
         remaining = next;
       }
       return deleted;
@@ -594,10 +654,13 @@ export async function planCloudCleanup(
   report: Report,
   now = Date.now(),
 ) {
+  const checkConfig = pinHistory(vault);
+  report = scopedReport(checkConfig, report);
   ensure(s.ready, "请先完成首轮同步。");
   const expectedRules = rules(s),
     excluded = exclusions(s.exclude);
   const { paths, ids, cache, removed } = await history(channel, s, report);
+  checkConfig();
   const revs = new Set(cache.map(([, m]) => m.rev));
   ensure(revs.size === cache.length, "远程版本目录重用，不能清理。");
   const checked = inventory({
@@ -656,10 +719,12 @@ export async function planCloudCleanup(
       )
       .reverse();
     if (!eligible.length) continue;
+    checkConfig();
     const file = vault.getFileByPath(path);
     if (!file || file.stat.size !== head.size) continue;
     const stamp = fileStamp(file);
     if ((await digest(await vault.readBinary(file))) !== head.hash) continue;
+    checkConfig();
     verifyFile(vault, path, stamp);
     const previous = chain[1]!;
     ensure(
@@ -667,6 +732,7 @@ export async function planCloudCleanup(
       "保留版本不完整，已停止清理。",
     );
     await readVersion(channel, head);
+    checkConfig();
     await readVersion(channel, previous);
     for (const old of eligible) {
       report("核对过期正文 " + (items.length + 1) + " / 20");
@@ -682,11 +748,13 @@ export async function planCloudCleanup(
     }
   }
   const check = async () => {
+    checkConfig();
     verifyRules(s, expectedRules);
     ensure(
       equal(ids, await channel.list()),
       "远程版本已变化，请重新预览清理。",
     );
+    checkConfig();
   };
   await check();
   let used = false;
@@ -707,10 +775,12 @@ export async function planCloudCleanup(
         await check();
         const unchanged = () => {
           guard();
+          checkConfig();
           verifyRules(s, expectedRules);
           verifyFile(vault, head.path, stamp);
         };
         const checkLocal = async () => {
+          checkConfig();
           const f = vault.getFileByPath(head.path);
           ensure(
             f === stamp.file &&
@@ -722,7 +792,9 @@ export async function planCloudCleanup(
         };
         await checkLocal();
         await readVersion(channel, head);
+        checkConfig();
         await readVersion(channel, previous);
+        checkConfig();
         ensure(
           (await channel.inspectOld(old.rev, old.path, old.hash!, old.size)) ===
             number,
@@ -759,7 +831,9 @@ export async function planCloudCleanup(
         completed.push([old.id, old.path]);
       }
       guard();
+      checkConfig();
       if (completed.length) await channel.remember(completed);
+      checkConfig();
       return completed.length;
     },
   };
@@ -775,13 +849,15 @@ async function stagedFile(path: string, base: string, target: string) {
   );
 }
 async function verifiedStage(
-  vault: Vault,
+  { vault, checkConfig }: PinnedVault,
   row: Row,
   reuse: ReturnType<typeof retryHistory>,
 ) {
+  checkConfig();
   const { file, original } = row.interrupted!;
   const target = row.heads[0]!.id;
   const stat = await vault.adapter.stat(file);
+  checkConfig();
   ensure(
     stat?.type === "file" &&
       stat.size <= MAX &&
@@ -789,6 +865,7 @@ async function verifiedStage(
       (await reuse(row.path, target, original)),
     "附件中断记录与历史不符，已保留，请检查本机版本。",
   );
+  checkConfig();
 }
 export async function scan(
   vault: Vault,
@@ -800,6 +877,8 @@ export async function scan(
   limits = defaults,
   notesOnly = false,
 ): Promise<Plan> {
+  const checkConfig = pinHistory(vault);
+  report = scopedReport(checkConfig, report);
   ensure(
     !notesOnly || state.ready || !state.attachments,
     "请连接 Wi-Fi 后核对含附件的首次同步，或先关闭包含附件和其他文件。",
@@ -807,6 +886,7 @@ export async function scan(
   const expectedRules = rules(state),
     excluded = exclusions(state.exclude);
   const { paths, cache, ids, removed } = await history(channel, state, report);
+  checkConfig();
   const { accepted, summary } = inventory(vault);
   ensure(
     !summary.review,
@@ -829,17 +909,18 @@ export async function scan(
   let wifiSkipped = 0;
   const oversized: string[] = [];
   const rows: Row[] = [];
-  const staged =
+  const staged = new Set<string>();
+  if (
     state.attachments &&
     !notesOnly &&
     state.mode !== "push" &&
     (await vault.adapter.exists(root))
-      ? new Set(
-          (await vault.adapter.list(root)).files.filter((f) =>
-            f.startsWith(root + "/pending-"),
-          ),
-        )
-      : new Set<string>();
+  ) {
+    checkConfig();
+    for (const file of (await vault.adapter.list(root)).files)
+      if (file.startsWith(root + "/pending-")) staged.add(file);
+  }
+  checkConfig();
   const reuse = retryHistory(vault, limits);
   const excludedPaths: string[] = [];
   for (const path of all) {
@@ -876,6 +957,7 @@ export async function scan(
       : auto && fingerprints
         ? await fingerprints.fingerprint(vault, file, expected)
         : await digest(await vault.readBinary(file));
+    checkConfig();
     if (stamp) verifyFile(vault, path, stamp);
     const last = previous ? versions.get(previous) : undefined;
     let kind: Kind;
@@ -916,9 +998,10 @@ export async function scan(
       if (staged.has(file)) {
         row.interrupted = { file, original: last.hash };
         try {
-          await verifiedStage(vault, row, reuse);
+          await verifiedStage({ vault, checkConfig }, row, reuse);
           if (local === undefined) row.kind = "下载";
         } catch {
+          checkConfig();
           // Keep the normal three-way decision, including a conflict for
           // a missing original. Nothing may clean up an unverified stage.
           delete row.interrupted;
@@ -928,7 +1011,9 @@ export async function scan(
     if (file) observedFiles.set(row, file);
     rows.push(row);
   }
+  checkConfig();
   const plan: Plan = {
+    checkConfig,
     rules: expectedRules,
     excludedPaths,
     unmatchedLines: [...excluded.unmatched],
@@ -1019,7 +1104,8 @@ export async function readVersion(c: Channel, v: Version) {
   );
   return data;
 }
-async function current(vault: Vault, r: Row) {
+async function current({ vault, checkConfig }: PinnedVault, r: Row) {
+  checkConfig();
   const f = vault.getFileByPath(r.path);
   if (!f) {
     ensure(
@@ -1028,6 +1114,7 @@ async function current(vault: Vault, r: Row) {
         !vault.getFileByPath(r.path),
       "本地路径发生变化，请重新比较。",
     );
+    checkConfig();
     return;
   }
   const observed = observedFiles.get(r);
@@ -1043,15 +1130,17 @@ async function current(vault: Vault, r: Row) {
     (await digest(data)) === r.local,
     "预览后本地文件已修改，请重新比较。",
   );
+  checkConfig();
   verifyFile(vault, r.path, stamp);
   return { f, data, stamp };
 }
 async function add(
-  vault: Vault,
+  { vault, checkConfig }: PinnedVault,
   path: string,
   data: ArrayBuffer,
   report: Report,
 ) {
+  checkConfig();
   let prefix = "";
   for (const segment of path.split("/").slice(0, -1)) {
     prefix += prefix ? "/" + segment : segment;
@@ -1059,17 +1148,20 @@ async function add(
       ensure(!(await vault.adapter.exists(prefix)), "文件夹路径被占用。");
       report("");
       await vault.createFolder(prefix);
+      checkConfig();
     }
   }
   ensure(!(await vault.adapter.exists(path)), "目标已经存在，未覆盖。");
   report("");
   const f = await vault.createBinary(path, data);
+  checkConfig();
   const stamp = fileStamp(f);
   ensure(
     f.path === path &&
       (await digest(await vault.readBinary(f))) === (await digest(data)),
     "本地新文件回读失败。",
   );
+  checkConfig();
   return stamp;
 }
 async function receive(
@@ -1080,12 +1172,13 @@ async function receive(
   limits: typeof defaults,
   reuse: ReturnType<typeof retryHistory>,
   fresh: () => Promise<void>,
+  trashFile?: TrashFile,
 ) {
-  const vault = p.vault;
+  p.checkConfig();
   const data = v.hash === null ? null : await readVersion(p.channel, v);
-  if (r.interrupted) await verifiedStage(vault, r, reuse);
+  if (r.interrupted) await verifiedStage(p, r, reuse);
   const source = await replace(
-    vault,
+    p,
     r,
     data,
     v.hash,
@@ -1093,6 +1186,7 @@ async function receive(
     limits,
     reuse,
     needsDecision(r) ? fresh : undefined,
+    trashFile,
   );
   return { data, source };
 }
@@ -1105,6 +1199,8 @@ export async function rollback(
   limits = defaults,
   verifyRevision?: () => Promise<void>,
 ) {
+  const checkConfig = pinHistory(vault);
+  report = scopedReport(checkConfig, report);
   validPath(vault, path);
   const original = vault.getFileByPath(path);
   ensure(
@@ -1124,6 +1220,7 @@ export async function rollback(
     );
   }
   const hash = await digest(data);
+  checkConfig();
   ensure(hash !== expected, "当前内容与此版本一致。");
   const row: Row = {
     path,
@@ -1137,7 +1234,7 @@ export async function rollback(
     observedFiles.set(row, original);
   }
   await replace(
-    vault,
+    { vault, checkConfig },
     row,
     data,
     hash,
@@ -1146,9 +1243,10 @@ export async function rollback(
     undefined,
     verifyRevision,
   );
+  checkConfig();
 }
 async function replace(
-  vault: Vault,
+  scope: PinnedVault,
   r: Row,
   data: ArrayBuffer | null,
   hash: string | null,
@@ -1156,12 +1254,15 @@ async function replace(
   limits: typeof defaults,
   reuse?: ReturnType<typeof retryHistory>,
   recheckDecision?: () => Promise<void>,
+  trashFile?: TrashFile,
 ) {
-  const before = await current(vault, r);
+  const { vault, checkConfig } = scope;
+  const before = await current(scope, r);
   report("");
   if (!before) {
     await recheckDecision?.();
-    if (data) return add(vault, r.path, data, report);
+    checkConfig();
+    if (data) return add(scope, r.path, data, report);
     return;
   }
   if (data && r.local === hash) return before.stamp;
@@ -1171,6 +1272,7 @@ async function replace(
   if (target && r.local && (await reuse?.(r.path, target, r.local))) {
     report("已核验并复用本次下载前的历史");
   } else {
+    checkConfig();
     record = await archive(
       vault,
       r.path,
@@ -1181,14 +1283,27 @@ async function replace(
       target,
     );
   }
+  checkConfig();
   if (recheckDecision) await recheckDecision();
-  const again = await current(vault, r);
+  const again = await current(scope, r);
   ensure(again && again.f === before.f);
   report("");
   verifyFile(vault, r.path, again.stamp);
   if (!data) {
-    await vault.trash(before.f, false);
-    ensure(!(await vault.adapter.exists(r.path)));
+    ensure(
+      trashFile && recheckDecision && record,
+      "缺少删除确认或保护副本，已停止。",
+    );
+    // Older hosts return void, newer ones can explicitly decline deletion.
+    const removed = await trashFile(before.f);
+    checkConfig();
+    ensure(
+      (removed === true || removed === undefined) &&
+        !(await vault.adapter.exists(r.path)) &&
+        !vault.getFileByPath(r.path),
+      "删除已取消或未完成，请重新查看差异。",
+    );
+    checkConfig();
     return;
   }
   if (/\.md$/i.test(r.path)) {
@@ -1214,21 +1329,27 @@ async function replace(
     } else {
       ensure(target && r.base, "附件同步基线缺失，已停止替换。");
       moved = await stagedFile(r.path, r.base, target);
+      checkConfig();
     }
     ensure(!(await vault.adapter.exists(moved)));
     report("");
     verifyFile(vault, r.path, again.stamp);
     await vault.adapter.rename(r.path, moved);
+    checkConfig();
     let created;
     try {
       ensure(
         (await digest(await vault.adapter.readBinary(moved))) === r.local,
         "附件同时发生修改，已保留本地副本。",
       );
-      created = await add(vault, r.path, data, report);
+      created = await add(scope, r.path, data, report);
     } catch (error) {
-      if (!(await vault.adapter.exists(r.path)))
+      // Preserve both the original and its history if the target is no longer safe.
+      checkConfig();
+      if (!(await vault.adapter.exists(r.path))) {
+        checkConfig();
         await vault.adapter.rename(moved, r.path);
+      }
       throw error;
     }
     report("");
@@ -1236,14 +1357,18 @@ async function replace(
       (await digest(await vault.adapter.readBinary(moved))) === r.local,
       "附件临时副本已变化，已保留。",
     );
+    checkConfig();
     await vault.adapter.remove(moved);
+    checkConfig();
     return created;
   }
+  checkConfig();
   const stamp = fileStamp(before.f);
   ensure(
     (await digest(await vault.readBinary(before.f))) === hash,
     "本地更新回读失败，请检查历史副本。",
   );
+  checkConfig();
   return stamp;
 }
 export function cloudBytes(cache: Plan["cache"], removed?: Set<string>) {
@@ -1297,11 +1422,26 @@ export async function applyBatches(
   choices: Map<string, string>,
   limits: typeof defaults,
   save: (s: Binding) => void,
+  trashFile?: TrashFile,
 ) {
+  p.checkConfig();
+  const checkpoint = (state: Binding) => {
+    p.checkConfig();
+    save(state);
+    p.checkConfig();
+  };
   const split = choices.size ? undefined : splitTransfers(p);
   if (!split || split.batches.length < 2) {
-    const next = await apply(p, report, choices, limits, undefined, save);
-    save(next);
+    const next = await apply(
+      p,
+      report,
+      choices,
+      limits,
+      undefined,
+      checkpoint,
+      trashFile,
+    );
+    checkpoint(next);
     return next;
   }
   const { batches, passive, incoming, commits } = split;
@@ -1330,7 +1470,7 @@ export async function applyBatches(
       choices,
       limits,
       totals,
-      save,
+      checkpoint,
     );
     if (!final)
       next = {
@@ -1338,7 +1478,7 @@ export async function applyBatches(
         ready: p.state.ready,
         last: label + next.last + "，尚未完成",
       };
-    save(next);
+    checkpoint(next);
     cache = next.cache;
     ids = cache.map(([id]) => id);
   }
@@ -1351,22 +1491,29 @@ export async function apply(
   limits = defaults,
   totals = { up: 0, down: 0, pending: 0, maintenance: "" },
   checkpoint?: (state: Binding) => void,
+  trashFile?: TrashFile,
 ) {
-  const { state, channel, vault } = p;
+  const { state, channel, vault, checkConfig } = p;
+  checkConfig();
+  report = scopedReport(checkConfig, report);
   verifyRules(state, p.rules);
   const reuse = retryHistory(vault, limits);
   async function finishStage(row: Row, head: Version) {
     if (!row.interrupted) return;
-    await verifiedStage(vault, row, reuse);
-    const restored = await current(vault, { ...row, local: head.hash! });
+    await verifiedStage(p, row, reuse);
+    const restored = await current(p, { ...row, local: head.hash! });
     ensure(restored);
     report("");
     await vault.adapter.remove(row.interrupted.file);
+    checkConfig();
   }
   const base = new Map(state.base),
     changes: FileVersion[] = [];
-  const fresh = async () =>
+  const fresh = async () => {
+    checkConfig();
     ensure(equal(p.ids, await channel.list()), "远程版本已变化，请重新比较。");
+    checkConfig();
+  };
   if (!unchangedPlan(p)) await fresh();
   let incoming = 0,
     writing = false;
@@ -1381,6 +1528,15 @@ export async function apply(
   let indexBytes = utf8(JSON.stringify(commit)).byteLength;
   for (const r of p.rows) {
     const pick = choices.get(r.path);
+    if (
+      r.local &&
+      pick &&
+      r.heads.some((h) => h.id === pick && h.hash === null)
+    )
+      ensure(
+        needsDecision(r) && trashFile,
+        "请手动确认删除，并检查文件管理器。",
+      );
     if (r.kind === "下载" && r.local && !/\.md$/i.test(r.path))
       ensure(
         hashOk(r.base) &&
@@ -1469,12 +1625,14 @@ export async function apply(
       ? state.pending
       : undefined;
   ensure(!p.writeHold || !writing, p.writeHold);
+  checkConfig();
   const drafts = await nextDrafts(
     state,
     committed,
     resume || !!heldTicket,
     channel,
   );
+  checkConfig();
   if (writing && checkpoint) {
     const { rev, time } = commit;
     const files = changes.flatMap((f) =>
@@ -1488,10 +1646,12 @@ export async function apply(
     }
     if (!resume || (files.length && !drafts.some((d) => d.rev === rev))) {
       const active = files.length ? [await draft(state, rev, 0, files)] : [];
+      const pending = { rev, time, signature: await signature(rev, time) };
+      checkConfig();
       checkpoint({
         ...state,
         drafts: [...drafts, ...active],
-        pending: { rev, time, signature: await signature(rev, time) },
+        pending,
       });
     }
   }
@@ -1505,9 +1665,11 @@ export async function apply(
         (!data || (await digest(data)) === f.hash),
       "待上传文件已变化，请重新比较。",
     );
+    checkConfig();
     const source = sources.get(path);
     if (source) verifyFile(vault, path, source);
     if (data?.byteLength) await channel.send(commit.rev, path, data, resume);
+    checkConfig();
     planned.delete(path);
   };
   for (const r of p.rows) {
@@ -1521,7 +1683,7 @@ export async function apply(
     }
     if (r.kind === "上传" || pick === "local" || pick === "delete") {
       ensure(state.mode !== "pull");
-      const local = await current(vault, r);
+      const local = await current(p, r);
       ensure(local || pick === "delete");
       if (local) sources.set(r.path, local.stamp);
       await send(r.path, local?.data);
@@ -1546,6 +1708,7 @@ export async function apply(
         limits,
         reuse,
         fresh,
+        pick ? trashFile : undefined,
       );
       await finishStage(r, selected);
       if (r.heads.length > 1) {
@@ -1568,6 +1731,7 @@ export async function apply(
     // Sending a body can take long enough for another save. Size and
     // mtime can stay identical, even when the file object is unchanged.
     for (const change of changes) {
+      checkConfig();
       if (change.hash !== null) {
         const source = sources.get(change.path);
         ensure(source);
@@ -1591,7 +1755,9 @@ export async function apply(
           "本地路径发生变化，请重新比较。",
         );
     }
+    checkConfig();
     const id = await channel.commit(raw);
+    checkConfig();
     cache.push([id, m]);
     for (const f of changes) base.set(f.path, id);
   }

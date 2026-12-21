@@ -66,7 +66,16 @@ async function fork(path, local = "local", selected = "cloud") {
   const plan = () => scan(v, channel, state, noop);
   const p = await plan();
   assert.equal(p.rows[0].heads.length, 2);
-  const merge = () => apply(p, noop, new Map([[path, pick]]));
+  const merge = (trashFile) =>
+    apply(
+      p,
+      noop,
+      new Map([[path, pick]]),
+      undefined,
+      undefined,
+      undefined,
+      trashFile,
+    );
   return { v, channel, index, plan, merge };
 }
 
@@ -129,7 +138,19 @@ for (const [path, local, selected] of [
 ]) {
   test(`merge source: stable choice ${path} → ${selected}`, async () => {
     const { v, index, plan, merge } = await fork(path, local, selected);
-    await merge();
+    if (selected === null) {
+      await assert.rejects(merge(), /手动确认删除/);
+      assert.equal(index.size, 2);
+      assert.deepEqual(v.getFileByPath(path).data, utf8(local).buffer);
+    }
+    await merge(async (file) => {
+      assert.equal(selected, null);
+      assert.equal(file, v.getFileByPath(path));
+      const [copy] = await entries(v);
+      assert(copy.protected);
+      assert.deepEqual((await readHistory(v, copy)).data, utf8(local).buffer);
+      return v.entries.delete(file.path);
+    });
     assert.equal(index.size, 3);
     const [row] = (await plan()).rows;
     assert.equal(row.kind, "一致");

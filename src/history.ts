@@ -1,8 +1,28 @@
 import type { App, Vault } from "obsidian";
-import { digest, ensure, MAX, utf8, uuid, validId, type Report } from "./core";
-import { inventory } from "./obsidian/vault-preview";
+import {
+  digest,
+  ensure,
+  isRecord,
+  json,
+  MAX,
+  utf8,
+  uuid,
+  validId,
+  type Report,
+} from "./core";
+import { inventory, pinConfig } from "./obsidian/vault-preview";
 
 export const root = ".bvs-history-v1";
+function safeLocation(v: Vault, item: string) {
+  return v.configDir.split(/[\\/]/)[0]!.toLowerCase() !== item.toLowerCase();
+}
+// Temporary attachment files and saved versions share this root. Do not
+// manage it if it is (or contains) Obsidian's configuration directory.
+export function pinHistory(v: Vault): () => void {
+  const guard = pinConfig(v);
+  ensure(safeLocation(v, root), "配置目录与本机历史目录冲突，已停止操作。");
+  return guard;
+}
 const pref = "baidu-vault-sync-retention-v1";
 export const defaults = {
   days: 30,
@@ -14,16 +34,27 @@ export const defaults = {
 };
 export type Policy = typeof defaults;
 export const MiB = 1024 * 1024;
-function checked(p: Policy) {
-  for (const k of Object.keys(defaults) as (keyof Policy)[])
-    ensure(
-      Number.isSafeInteger(p[k]) && p[k] >= 1 && p[k] <= 1000000,
-      "历史设置应为 1 至 1000000 的整数。",
-    );
+function validPolicy(p: unknown): p is Policy {
+  return (
+    isRecord(p) &&
+    Object.keys(defaults).every((k) => {
+      const n = p[k];
+      return (
+        typeof n === "number" &&
+        Number.isSafeInteger(n) &&
+        n >= 1 &&
+        n <= 1000000
+      );
+    })
+  );
+}
+function checked(p: unknown) {
+  ensure(validPolicy(p), "历史设置应为 1 至 1000000 的整数。");
   return p;
 }
 export function policy(app: App) {
-  const stored = app.loadLocalStorage(pref);
+  const stored: unknown = app.loadLocalStorage(pref);
+  ensure(stored == null || isRecord(stored), "历史设置损坏，已停止清理。");
   return checked({
     ...defaults,
     attachmentDays: stored?.days ?? defaults.attachmentDays,
@@ -35,9 +66,12 @@ export function savePolicy(app: App, p: Policy) {
   ensure(JSON.stringify(policy(app)) === JSON.stringify(p), "历史设置未保存。");
 }
 
-async function folder(v: Vault) {
-  ensure(v.configDir.toLowerCase() !== root);
-  if (!(await v.adapter.exists(root))) await v.adapter.mkdir(root);
+async function folder(v: Vault, guard: () => void) {
+  guard();
+  if (!(await v.adapter.exists(root))) {
+    guard();
+    await v.adapter.mkdir(root);
+  }
 }
 export function validPath(v: Vault, path: string) {
   ensure(
@@ -63,9 +97,13 @@ export type Entry = {
   attachment?: boolean;
 };
 export async function entries(v: Vault, stages?: string[]) {
+  const guard = pinHistory(v);
   const items: Entry[] = [];
   if (await v.adapter.exists(root)) {
-    for (const file of (await v.adapter.list(root)).files) {
+    guard();
+    const { files } = await v.adapter.list(root);
+    guard();
+    for (const file of files) {
       if (!file.startsWith(root + "/")) continue;
       if (stages && file.startsWith(root + "/replace-")) stages.push(file);
       const m = pattern.exec(file.slice(root.length + 1));
@@ -80,12 +118,17 @@ export async function entries(v: Vault, stages?: string[]) {
         });
     }
   }
+  guard();
   return items.sort((a, b) => b.time - a.time);
 }
 export async function localVersions(v: Vault, path: string) {
+  const guard = pinHistory(v);
   validPath(v, path);
   const group = await digest(utf8(path).buffer);
-  return (await entries(v)).filter((e) => e.group === group);
+  guard();
+  const items = await entries(v);
+  guard();
+  return items.filter((e) => e.group === group);
 }
 export async function removeOrdinary(
   v: Vault,
@@ -94,11 +137,15 @@ export async function removeOrdinary(
   report: Report,
 ) {
   ensure(!e.protected, "受保护副本不能删除。");
+  const guard = pinHistory(v);
   const old = await readHistory(v, e);
   ensure(old.path === path, "不是所选文件的版本。");
   report("");
+  guard();
   await v.adapter.remove(e.file);
+  guard();
   ensure(!(await v.adapter.exists(e.file)), "版本删除未确认。");
+  guard();
 }
 async function name(
   kind: string,
@@ -115,42 +162,55 @@ async function name(
   );
 }
 export async function readHistory(v: Vault, e: Entry) {
+  const guard = pinHistory(v);
   const a = v.adapter;
   const m = pattern.exec(e.file.slice(root.length + 1));
   ensure(e.file.startsWith(root + "/") && m && Number(m[3]) <= MAX + 8192);
   const stat = await a.stat(e.file);
+  guard();
   ensure(
     stat?.type === "file" && stat.size === Number(m[3]),
     "历史文件大小不符，已保留。",
   );
   const raw = await a.readBinary(e.file);
+  guard();
   const split = new Uint8Array(raw).indexOf(10);
   ensure(split > 0 && split < 8192 && raw.byteLength - split - 1 <= MAX);
-  const header = JSON.parse(new TextDecoder().decode(raw.slice(0, split)));
-  const { path, kind, time } = header;
+  const header = json(raw.slice(0, split));
+  ensure(isRecord(header), "历史记录异常，已保留。");
+  const { path, kind, time, target } = header;
+  ensure(typeof path === "string", "历史文件路径异常。");
   validPath(v, path);
   ensure(
     header.format === "bvs-local-1" &&
+      (header.id === undefined || validId(header.id)) &&
+      (target === undefined ||
+        (typeof target === "string" && /^[a-f0-9]{64}$/.test(target))) &&
+      typeof kind === "string" &&
       kind === m[1] &&
       time === Number(m[2]) &&
       e.protected === (kind === "p") &&
       (await name(kind, time, path, raw)) === e.file,
     "历史内容校验失败，已保留。",
   );
+  guard();
   return {
-    path: path as string,
+    path,
     data: raw.slice(split + 1),
-    target: header.target as unknown,
+    target,
   };
 }
 
 // Only index once per batch. A previous failure may have saved the original
 // successfully even though creating its replacement failed.
 export function retryHistory(v: Vault, limits: Policy) {
+  const guard = pinHistory(v);
   let latest: Map<string, Entry> | undefined;
   return async (path: string, target: string, original: string) => {
+    guard();
     if (!latest) {
       const items = await entries(v);
+      guard();
       const skip = new Set(expired(items, limits));
       latest = new Map();
       for (const e of items) {
@@ -159,13 +219,15 @@ export function retryHistory(v: Vault, limits: Policy) {
       }
     }
     const candidate = latest.get(await digest(utf8(path).buffer));
+    guard();
     if (!candidate) return false;
     const old = await readHistory(v, candidate);
-    return (
+    const matches =
       old.target === target &&
       old.path === path &&
-      (await digest(old.data)) === original
-    );
+      (await digest(old.data)) === original;
+    guard();
+    return matches;
   };
 }
 export async function archive(
@@ -177,6 +239,7 @@ export async function archive(
   limits = defaults,
   target?: string,
 ) {
+  const guard = pinHistory(v);
   validPath(v, path);
   ensure(data.byteLength <= MAX);
   checked(limits);
@@ -193,9 +256,11 @@ export async function archive(
       )
         continue;
       report("核验已有保护版本");
+      guard();
       const previous = await readHistory(v, record);
       if (previous.path === path && (await digest(previous.data)) === hash) {
         report("已核验并复用原保护副本");
+        guard();
         return record.file;
       }
     }
@@ -226,13 +291,17 @@ export async function archive(
   raw.set(new Uint8Array(data), header.length);
   const file = await name(kind, time, path, raw.buffer);
   report("保存本地历史");
-  await folder(v);
+  await folder(v, guard);
+  guard();
   ensure(!(await v.adapter.exists(file)));
+  guard();
   await v.adapter.writeBinary(file, raw.buffer);
+  guard();
   ensure(
     (await name(kind, time, path, await v.adapter.readBinary(file))) === file,
     "本地历史回读失败，未覆盖原文。",
   );
+  guard();
   return file;
 }
 
@@ -249,6 +318,7 @@ async function finishReplacement(
   file: string,
   items: Entry[],
   report: Report,
+  guard: () => void,
 ) {
   const m = /^replace-([a-f0-9]{64})-([a-f0-9]{64})\.bin$/.exec(
     file.slice(root.length + 1),
@@ -259,14 +329,18 @@ async function finishReplacement(
   );
   if (!record) return;
   const { path, data } = await readHistory(v, record);
+  guard();
   const f = v.getFileByPath(path);
   if (!f || f.path !== path || f.stat.size > MAX || /\.md$/i.test(path)) return;
   const meta = await v.adapter.stat(file);
+  guard();
   if (meta?.type !== "file" || meta.size !== data.byteLength) return;
   if ((await digest(await v.readBinary(f))) !== m[2]) return;
+  guard();
   if ((await digest(await v.adapter.readBinary(file))) !== (await digest(data)))
     return;
   report("核验替换临时件");
+  guard();
   await v.adapter.remove(file);
 }
 function retention(
@@ -317,33 +391,44 @@ export async function cleanup(
   report: Report,
   preview?: readonly Entry[],
 ) {
+  const guard = pinHistory(v);
   let removed = 0,
     failed = 0;
   const stages: string[] = [];
   const items = await entries(v, preview ? undefined : stages);
+  guard();
   const { stale, verify } = retention(items, p, Date.now(), preview);
   for (const e of verify) {
     report("核验占用历史名额的版本");
+    guard();
     try {
       await readHistory(v, e);
     } catch {
+      guard();
       ensure(false, "保留版本校验失败，已停止清理，未删除普通历史。");
     }
   }
   for (const e of stale) {
     report("检查过期的普通历史");
+    guard();
     try {
       await readHistory(v, e);
     } catch {
+      guard();
       failed++;
       continue;
     }
     report("");
+    guard();
     await v.adapter.remove(e.file);
+    guard();
     removed++;
   }
   ensure(!failed, "部分普通历史校验失败，已跳过异常文件。");
-  for (const file of stages) await finishReplacement(v, file, items, report);
+  for (const file of stages) {
+    await finishReplacement(v, file, items, report, guard);
+    guard();
+  }
   return removed;
 }
 
@@ -353,14 +438,16 @@ const legacyName = (s: string) =>
   (s.startsWith("BVS-History-") &&
     validId(s.slice(12).replace(/\.bin$/, ""))) ||
   (s.startsWith("BVS-Restore-") && validId(s.slice(12)));
-function safeLocation(v: Vault, item: string) {
-  const config = v.configDir.replace(/\\/g, "/").split("/")[0]!.toLowerCase();
-  return config !== item.toLowerCase() && config !== root;
-}
 export async function legacy(v: Vault, hidden: boolean) {
+  const guard = pinHistory(v);
   const base = hidden ? root : "/";
-  if (hidden && !(await v.adapter.exists(root))) return [];
+  if (hidden) {
+    const found = await v.adapter.exists(root);
+    guard();
+    if (!found) return [];
+  }
   const list = await v.adapter.list(base);
+  guard();
   return [
     ...list.folders.filter((p) => !p.endsWith(".bin")),
     ...list.files.filter((p) => p.endsWith(".bin")),
@@ -370,42 +457,58 @@ export async function legacy(v: Vault, hidden: boolean) {
     .filter((item) => legacyName(item) && safeLocation(v, item));
 }
 export async function relocate(v: Vault, item: string, hide: boolean) {
+  const guard = pinHistory(v);
   ensure(legacyName(item) && (await legacy(v, !hide)).includes(item));
-  await moveLegacy(v, item, hide);
+  await moveLegacy(v, item, hide, guard);
 }
 export async function collectLegacy(
   v: Vault,
   selected: string[],
   report: Report,
 ) {
+  const guard = pinHistory(v);
   const visible = new Set(await legacy(v, false));
+  guard();
   ensure(
     selected.length &&
       new Set(selected).size === selected.length &&
       selected.every((n) => visible.has(n)),
     "旧目录已变化，请重新检查。",
   );
-  for (const name of selected)
+  for (const name of selected) {
     ensure(
       !(await v.adapter.exists(root + "/" + name)),
       "隐藏区已有同名项，未移动。",
     );
+    guard();
+  }
   for (const [i, item] of selected.entries()) {
     report("收纳 " + (i + 1) + " / " + selected.length);
-    await moveLegacy(v, item, true);
+    await moveLegacy(v, item, true, guard);
   }
 }
-async function moveLegacy(v: Vault, item: string, hide: boolean) {
+async function moveLegacy(
+  v: Vault,
+  item: string,
+  hide: boolean,
+  guard: () => void,
+) {
+  guard();
   ensure(legacyName(item) && safeLocation(v, item));
-  await folder(v);
+  await folder(v, guard);
+  guard();
   const hidden = root + "/" + item;
   const from = hide ? item : hidden,
     to = hide ? hidden : item;
   ensure(await v.adapter.exists(from), "原目录已变化，请重新检查。");
+  guard();
   ensure(!(await v.adapter.exists(to)), "目标已存在，未移动。");
+  guard();
   await v.adapter.rename(from, to);
-  ensure(
-    (await v.adapter.exists(to)) && !(await v.adapter.exists(from)),
-    "移动结果未确认，请检查两个目录。",
-  );
+  guard();
+  const message = "移动结果未确认，请检查两个目录。";
+  ensure(await v.adapter.exists(to), message);
+  guard();
+  ensure(!(await v.adapter.exists(from)), message);
+  guard();
 }

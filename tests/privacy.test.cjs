@@ -4,6 +4,57 @@ const manifest = require("../manifest.json");
 const pkg = require("../package.json");
 const lock = require("../package-lock.json");
 
+test("both standalone guides are linked and included in public source", async () => {
+  const { verifyRelease } = await import("../scripts/public-files.mjs");
+  const files = await verifyRelease();
+  const english = files.get("README.md").toString();
+  assert.match(english, /\[简体中文\]\(README\.zh-CN\.md\)/);
+  const chinese = files.get("README.zh-CN.md").toString();
+  assert.match(chinese, /\[English\]\(README\.md\)/);
+  assert.match(english, /^## Installation$/m);
+  assert.match(english, /^## Usage$/m);
+  assert.match(chinese, /^## 1\. 找到插件$/m);
+  assert.doesNotMatch(english, /^## 1\. 找到插件$/m);
+  assert.doesNotMatch(chinese, /^## Installation$/m);
+  const links = (text) =>
+    [...text.matchAll(/\]\((https:\/\/[^)]+)\)/g)].map((m) => m[1]).sort();
+  assert.deepEqual(links(english), links(chinese));
+  for (const section of [english, chinese]) {
+    for (const phrase of [
+      "AppKey",
+      "SecretKey",
+      "/apps/DemoNotes",
+      "开始连接",
+      "检查授权",
+      "创建远程库",
+      "加入远程库",
+      "启用前台自动同步",
+      "受控上传",
+      "仅同步笔记",
+      "仅 Wi-Fi",
+      "不限制",
+      "4 MiB",
+      "100 MiB",
+      "确认启用上传",
+      "确认停用上传",
+      "核验并继续清理",
+      "找回存档",
+      "选中整个文件夹",
+      "确认还原到新目录",
+      "main.js",
+      "manifest.json",
+      "styles.css",
+      ".obsidian/plugins/penvoryn/",
+      "pan.baidu.com/union/console/applist",
+    ])
+      assert.ok(section.includes(phrase), phrase);
+    assert.doesNotMatch(
+      section,
+      /开发档案|测试流程|npm (?:run|test)|QINGZHU_|#1-找到插件/,
+    );
+  }
+});
+
 test("community manifest: reject invalid identifiers before checking pinned identity", async () => {
   const { validateManifest } = await import("../scripts/public-files.mjs");
   assert.equal(manifest.id, "penvoryn");
@@ -105,4 +156,5 @@ test("release scan rejects private literals without printing their values", asyn
   }
   checkText("src/demo.ts", "client_secret: config.secret, access_token: token");
   checkText("README.md", "/apps/DemoNotes");
+  checkText("README.zh-CN.md", "/apps/DemoNotes");
 });

@@ -45,6 +45,120 @@ test("device flow, refresh on expiry, disconnect clears only plugin key", async 
   assert.equal(acc.load(), undefined);
   await assert.rejects(acc.connect());
 });
+test("reject corrupted credentials and malformed refresh without replacing the stored session", async () => {
+  const api = fake();
+  const { storage, acc } = await setup({
+    send: async (req) => {
+      const reply = await api.send(req);
+      if (req.url.includes("grant_type=refresh_token"))
+        reply.json.expires_in = Number.MAX_VALUE;
+      return reply;
+    },
+  });
+  const previous = acc.load();
+  api.calls.length = 0;
+  for (const bad of [
+    null,
+    [],
+    { ...previous, root: [api.root] },
+    { ...previous, expires: "0" },
+  ]) {
+    const raw = JSON.stringify(bad);
+    storage.value = raw;
+    await assert.rejects(acc.connect(), /连接记录损坏/);
+    assert.equal(storage.value, raw);
+  }
+  assert.equal(api.calls.length, 0);
+  const expired = JSON.stringify({ ...previous, expires: 0 });
+  storage.value = expired;
+  await assert.rejects(acc.connect(), /未返回完整授权/);
+  assert.equal(storage.value, expired);
+  assert.equal(api.calls.length, 1);
+});
+test("malformed user info cannot impersonate the account by string coercion", async () => {
+  const api = fake();
+  let uk = "11";
+  const { storage, acc } = await setup({
+    send: (req) =>
+      req.url.includes("method=uinfo")
+        ? Promise.resolve({ status: 200, json: { uk } })
+        : api.send(req),
+  });
+  const previous = storage.value;
+  for (uk of [[11], { id: 11 }, 1.2, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(acc.connect(), /无法识别百度账号/);
+    assert.equal(storage.value, previous);
+  }
+});
+test("invalid response envelopes fail closed and never echo response details", async () => {
+  for (const json of [
+    null,
+    [],
+    { error: ["fake-secret"] },
+    { errno: null },
+    { error_code: "0" },
+  ]) {
+    const http = new Http(async () => ({ status: 200, json }), noop);
+    await assert.rejects(
+      http.call("https://pan.baidu.com", {}),
+      /百度响应异常。$/,
+    );
+  }
+});
+test("malformed metadata is never coerced into a matching file number or followed to download", async () => {
+  const { api, drive, session } = await setup();
+  await drive.initialize("test");
+  for (const corrupt of [
+    () => null,
+    (item) => ({ ...item, fs_id: [item.fs_id] }),
+    (item) => ({ ...item, size: String(item.size) }),
+    (item) => ({ ...item, dlink: [item.dlink] }),
+  ]) {
+    api.calls.length = 0;
+    const local = new Drive(
+      new Http(async (req) => {
+        const reply = await api.send(req);
+        if (req.url.includes("method=filemetas"))
+          reply.json.list[0] = corrupt(reply.json.list[0]);
+        return reply;
+      }, noop),
+      session,
+    );
+    await assert.rejects(
+      local.identity(drive.id),
+      (e) => e.name === "Error" && !e.message.includes("fake-access"),
+    );
+    assert(api.calls.at(-1).url.includes("method=filemetas"));
+  }
+});
+test("remote object gate rejects hidden paths, control characters, traversal and private output before network", async () => {
+  const { api, drive } = await setup();
+  await drive.initialize("test");
+  const channel = await drive.channel(drive.id, true);
+  api.calls.length = 0;
+  const rev = uuid();
+  for (const path of [
+    ".obsidian/config.json",
+    "notes/.hidden/abc",
+    "BVS-History-test/abc",
+    "../x",
+    "x/y\u001fz",
+    "n/a\\b",
+    "错".repeat(256),
+  ]) {
+    await assert.rejects(channel.fetch(rev, path));
+    await assert.rejects(channel.send(rev, path, new ArrayBuffer(1)));
+  }
+  for (const code of [0, 1, 9, 10, 13, 31, 127]) {
+    const value = "a" + String.fromCharCode(code) + "b";
+    assert.throws(() => vaultName(value));
+    assert.throws(() => validateRoot("/apps/" + value));
+  }
+  assert.equal(api.calls.length, 0);
+  const bytes = new Uint8Array([1, 2]).buffer;
+  await channel.send(rev, "笔记/示例 1.md", bytes);
+  assert.deepEqual(await channel.fetch(rev, "笔记/示例 1.md"), bytes);
+});
 test("remote identity works without entering old backup storage", async () => {
   const { api, session, http, drive } = await setup();
   assert.deepEqual(await drive.sources(), []);

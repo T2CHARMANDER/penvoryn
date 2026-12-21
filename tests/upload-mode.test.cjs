@@ -188,6 +188,76 @@ test("interrupted before retirement: verify again, resume only cleanup; newer ed
   assert.equal((await restore(done.id))["A.md"], "10");
   assert.equal((await restore((await save()).id))["A.md"], "11");
 });
+test("rolling: lost root deletion reply, a fresh client only reclaims unshared blocks", async () => {
+  const { v, b, api, source, keys, edit, restore, open } = await ten();
+  const dir = api.root + "/archives-v1/" + b.id;
+  const rootPath = dir + "/roots/" + keys[0] + ".json";
+  const [page] = (await version(await open(), b.id, keys[0])).root.pages;
+  const oldPage = dir + "/blocks/" + page.slice(0, 2) + "/" + page + ".bin";
+  const deleted = [];
+  let persisted = null;
+  function restart() {
+    const log = {
+      read: async () => structuredClone(persisted),
+      write: async (entry) => {
+        persisted = structuredClone(entry);
+      },
+    };
+    const send = async (req) => {
+      if (new URL(req.url).searchParams.get("method") !== "filemanager")
+        return api.send(req);
+      const [path] = JSON.parse(new URLSearchParams(req.body).get("filelist"));
+      deleted.push(path);
+      const reply = await api.send(req);
+      if (path === rootPath) throw Error("lost root reply");
+      return reply;
+    };
+    const drive = new Drive(new Http(send, noop), {
+      root: api.root,
+      id: b.device,
+      access: "fake-access",
+      name: "test",
+    });
+    const open = (write) => drive.archive(b.id, write);
+    return {
+      review: async () =>
+        uploadReview(await open(false), b, source, [], noop, log),
+      commit: async (r) =>
+        publish(v, b, await open(true), source, r, noop, ARCHIVE_BUDGET, log),
+    };
+  }
+  // Same packed bytes as point 1, but the renamed file needs a new manifest.
+  await edit(0);
+  await v.rename(v.getFileByPath("A.md"), "A1.md");
+  const first = restart();
+  await assert.rejects(first.commit(await first.review()), /网络请求未完成/);
+  assert.deepEqual(deleted, [rootPath]);
+  assert(!api.nodes.has(rootPath));
+  const retained = keys.slice(1).concat(persisted.head);
+  const written = api.uploads.length;
+  await v.process(v.getFileByPath("A1.md"), () => "new draft");
+  const next = restart();
+  const r = await next.review();
+  assert(r.pending);
+  assert.deepEqual(r.ids, [...retained].sort());
+  const done = await next.commit(r);
+  assert.equal(done.id, retained.at(-1));
+  assert(done.reconciled && !done.sourceVerified);
+  assert.equal(api.uploads.length, written);
+  assert.equal(persisted, null);
+  assert.deepEqual(deleted, [rootPath, oldPage]);
+  for (let i = 1; i < keys.length; i++)
+    assert.deepEqual(await restore(keys[i]), {
+      "A.md": String(i),
+      "B.bin": "y",
+    });
+  assert.deepEqual(await restore(done.id), { "A1.md": "0", "B.bin": "y" });
+  b.last = done.id;
+  const fresh = await next.review();
+  assert(!fresh.pending);
+  const saved = await next.commit(fresh);
+  assert.equal((await restore(saved.id))["A1.md"], "new draft");
+});
 test("rolling: after commit damaged new data cannot cost the oldest point", async () => {
   const { keys, review, open, edit, commit, restore } = await ten();
   await edit(10);

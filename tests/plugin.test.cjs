@@ -19,15 +19,32 @@ function launch({
     timers = [];
   let scheduled;
   const display = [];
+  const buttons = new Map();
+  // Keep the modal's feedback timer separate from the plugin's scheduler.
+  let timerId = 0;
+  const feedback = new Map();
+  const modalWindow = {
+    navigator: {},
+    setTimeout(fn, ms) {
+      feedback.set(++timerId, { fn, ms });
+      return timerId;
+    },
+    clearTimeout(id) {
+      feedback.delete(id);
+    },
+    feedback,
+  };
   const fields = [],
     links = [];
   const element = () => ({
+    win: modalWindow,
     empty() {
       display.length = 0;
     },
     addClass() {},
     setText(value) {
       display.push(value);
+      this.text = value;
     },
     querySelectorAll: () => [],
     remove() {},
@@ -35,7 +52,10 @@ function launch({
       if (opts?.text) display.push(opts.text);
       return element();
     },
-    setAttribute() {},
+    setAttribute(name, value) {
+      if (name === "role" && value === "status") modalWindow.status = this;
+      if (name === "data-copied") this.copied = value;
+    },
     createEl(tag, opts) {
       display.push(opts.text);
       const el = element();
@@ -44,10 +64,20 @@ function launch({
         fields.push({ opts, el });
       }
       if (tag === "a") links.push({ opts, el });
+      if (tag === "button") {
+        el.opts = opts;
+        buttons.set(opts.attr?.["aria-label"] ?? opts.text, el);
+      }
       return el;
     },
   });
   const host = {
+    setIcon(el, value) {
+      el.icon = value;
+    },
+    setTooltip(el, value) {
+      el.tooltip = value;
+    },
     TFile: class {
       constructor(path) {
         this.path = path;
@@ -89,6 +119,7 @@ function launch({
             return this;
           },
           onChange(fn) {
+            input.change = fn;
             if (field === "方向" || field === "移动数据同步")
               actions.set(field, fn);
           },
@@ -186,9 +217,12 @@ function launch({
       }
     },
     document: { hidden: false },
+    activeDocument: { hidden: false },
     navigator: nav,
     URLSearchParams,
     window: {
+      document: { hidden: false },
+      indexedDB,
       get require() {
         return host.desktopRequire;
       },
@@ -244,6 +278,8 @@ function launch({
     journal,
     dialogs,
     nav,
+    buttons,
+    modalWindow,
     display,
     fields,
     links,
@@ -699,6 +735,206 @@ async function connected(broken = false, mobile = false, kit) {
   return { ...ui, id, click, storage, secret: () => raw };
 }
 const uploadSlot = "baidu-vault-sync-binding-v1";
+async function authorizationPage(mobile) {
+  const { fake } = require("./fake.cjs");
+  const ui = await connected(false, mobile);
+  const { plugin, storage, host, click, fields, buttons, modalWindow } = ui;
+  plugin.active.close();
+  const api = fake();
+  host.requestUrl = api.send;
+  storage.delete(uploadSlot);
+  plugin.app.secretStorage.setSecret("", "");
+  const copied = [];
+  modalWindow.navigator.clipboard = {
+    writeText: async (value) => copied.push(value),
+  };
+  plugin.center();
+  await plugin.active.ready;
+  await click("开始连接");
+  fields[0].el.value = "fake-key";
+  fields[1].el.value = "fake-secret";
+  fields[2].el.value = api.root;
+  await click("确认测试库并获取授权码");
+  assert(ui.actions.has("检查授权"), "expected device code screen");
+  const button = buttons.get("复制授权码");
+  assert(button, "missing explicit copy button");
+  assert.deepEqual(copied, []);
+  return { ...ui, api, copied, button };
+}
+for (const mobile of [false, true]) {
+  test(
+    "device code: accessible icon and brief feedback, mobile=" + mobile,
+    async () => {
+      const { button, modalWindow, plugin, copied } =
+        await authorizationPage(mobile);
+      assert.equal(button.opts.type, "button");
+      assert(!button.opts.text, "old visible copy label must not remain");
+      assert.equal(button.opts.attr["aria-label"], "复制授权码");
+      assert.match(button.opts.cls, /\bbvs-copy-code\b/);
+      assert.equal(button.tooltip, "复制授权码");
+      assert.equal(button.icon, "copy");
+      const { feedback, status } = modalWindow;
+      await button.onclick();
+      assert.equal(button.icon, "check");
+      assert.equal(status.text, "已复制授权码。");
+      assert.equal(status.copied, "true");
+      assert.equal(feedback.size, 1);
+      const first = [...feedback.keys()][0];
+      await button.onclick();
+      assert.deepEqual(copied, ["ABCD", "ABCD"]);
+      assert.equal(button.icon, "check");
+      assert(!feedback.has(first));
+      assert.equal(feedback.size, 1);
+      const [[id, timer]] = feedback;
+      assert.equal(timer.ms, 1600);
+      feedback.delete(id);
+      timer.fn();
+      assert.equal(button.icon, "copy");
+      assert.equal(status.copied, "false");
+      assert.equal(status.text, "");
+      assert.equal(feedback.size, 0);
+      plugin.onunload();
+    },
+  );
+  test(
+    "device code: no stale check after failed retry or page exit, mobile=" +
+      mobile,
+    async () => {
+      const { button, modalWindow, click, plugin } =
+        await authorizationPage(mobile);
+      const { feedback, navigator } = modalWindow;
+      const clipboard = navigator.clipboard;
+      await button.onclick();
+      assert.equal(button.icon, "check");
+      navigator.clipboard = undefined;
+      await button.onclick();
+      assert.equal(button.icon, "copy");
+      assert.equal(feedback.size, 0);
+      assert.match(modalWindow.status.text, /手动/);
+      assert.equal(modalWindow.status.copied, "false");
+      navigator.clipboard = clipboard;
+      await button.onclick();
+      assert.equal(feedback.size, 1);
+      await click("返回首页");
+      assert.equal(feedback.size, 0);
+      plugin.onunload();
+      const closing = await authorizationPage(mobile);
+      await closing.button.onclick();
+      assert.equal(closing.modalWindow.feedback.size, 1);
+      closing.plugin.active.close();
+      assert.equal(closing.modalWindow.feedback.size, 0);
+      closing.plugin.onunload();
+    },
+  );
+  test(
+    "device code: reopening stays connected and unbound, mobile=" + mobile,
+    async () => {
+      const { click, plugin, actions, storage, api, copied, button } =
+        await authorizationPage(mobile);
+      const slot = "baidu-vault-sync-instance-v1";
+      const instance = storage.get(slot);
+      const secrets = new Map();
+      plugin.app.secretStorage.getSecret = (key) => secrets.get(key) ?? null;
+      plugin.app.secretStorage.setSecret = (key, value) =>
+        secrets.set(key, value);
+      await button.onclick();
+      await click("检查授权");
+      assert.equal(secrets.size, 1);
+      const before = new Map(secrets);
+      const calls = api.calls.length;
+      plugin.active.close();
+      actions.clear();
+      plugin.center();
+      await plugin.active.ready;
+      assert(actions.has("管理连接") && !actions.has("开始连接"));
+      assert(actions.has(mobile ? "加入远程库" : "选择同步模式"));
+      assert.equal(storage.get(slot), instance);
+      assert(!storage.has(uploadSlot));
+      assert.deepEqual(secrets, before);
+      assert.deepEqual(copied, ["ABCD"]);
+      assert.equal(api.calls.length, calls);
+      plugin.onunload();
+    },
+  );
+  test("device code: explicit copy only, mobile=" + mobile, async () => {
+    const { button, copied, plugin, display, api, secret, click } =
+      await authorizationPage(mobile);
+    const pending = button.onclick();
+    // Clipboard access must start synchronously within the click gesture.
+    assert.deepEqual(copied, ["ABCD"]);
+    await pending;
+    assert.match(display.join(" "), /已复制授权码/);
+    assert.equal(api.calls.length, 1);
+    assert.equal(secret(), "");
+    await click("检查授权");
+    assert.equal(JSON.parse(secret()).owner, "11");
+    await button.onclick();
+    assert.deepEqual(copied, ["ABCD"]);
+    plugin.onunload();
+  });
+  test(
+    "device code: rejected or missing clipboard and expiry, mobile=" + mobile,
+    async () => {
+      const { button, copied, plugin, display, modalWindow, clock, api } =
+        await authorizationPage(mobile);
+      const clipboard = modalWindow.navigator.clipboard;
+      for (const value of [
+        undefined,
+        {
+          writeText: async () => {
+            throw Error("sensitive");
+          },
+        },
+      ]) {
+        modalWindow.navigator.clipboard = value;
+        const offset = display.length;
+        await button.onclick();
+        assert.match(display.slice(offset).join(" "), /手动/);
+        assert.doesNotMatch(display.join(" "), /sensitive|已复制授权码/);
+      }
+      modalWindow.navigator.clipboard = clipboard;
+      clock.offset += 300000;
+      await button.onclick();
+      assert.match(display.join(" "), /过期/);
+      assert.deepEqual(copied, []);
+      assert.equal(api.calls.length, 1);
+      plugin.onunload();
+    },
+  );
+  test(
+    "device code: no stale copies or late feedback, mobile=" + mobile,
+    async () => {
+      const { button, plugin, display, modalWindow, storage, click, copied } =
+        await authorizationPage(mobile);
+      storage.set(uploadSlot, { purpose: "upload" });
+      await button.onclick();
+      assert.deepEqual(copied, []);
+      storage.delete(uploadSlot);
+      let release;
+      modalWindow.navigator.clipboard.writeText = (value) => {
+        copied.push(value);
+        return new Promise((resolve) => (release = resolve));
+      };
+      const pending = button.onclick();
+      button.onclick();
+      assert.deepEqual(copied, ["ABCD"]);
+      await click("返回首页");
+      const before = display.slice();
+      release();
+      await pending;
+      assert.deepEqual(display, before);
+      assert.equal(modalWindow.feedback.size, 0);
+      modalWindow.navigator.clipboard.writeText = async (value) =>
+        copied.push(value);
+      await button.onclick();
+      plugin.active.close();
+      await button.onclick();
+      assert.deepEqual(copied, ["ABCD"]);
+      assert.deepEqual(display, []);
+      plugin.onunload();
+    },
+  );
+}
 test("mobile network: exactly three device-local choices; policy alone keeps confirmed scope", async () => {
   const pc = await connected();
   await pc.click("同步设置");
@@ -844,6 +1080,54 @@ for (const mode of ["notes", "wifi"])
       plugin.onunload();
     },
   );
+test("mobile manual: reject stale settings before reading the new configuration", async () => {
+  const { click, plugin, state, display, api } = await networkDialog(
+    "wifi",
+    "wifi",
+  );
+  await click("查看同步差异");
+  const before = JSON.stringify(state());
+  const calls = api.calls.length;
+  let reads = 0;
+  plugin.app.vault.adapter.read = async () => {
+    reads++;
+    return "[]";
+  };
+  plugin.app.vault.configDir = "NewSettings";
+  await click("确认同步");
+  assert.equal(reads, 0);
+  assert.equal(api.calls.length, calls);
+  assert.equal(JSON.stringify(state()), before);
+  assert.match(display.join(" "), /配置目录/);
+  plugin.onunload();
+});
+test("mobile manual: configuration changes during precreate stop before body transfer", async () => {
+  const { click, plugin, api, state, display } = await networkDialog(
+    "wifi",
+    "wifi",
+  );
+  await click("查看同步差异");
+  const before = JSON.stringify(state().base);
+  const send = api.send;
+  let cut;
+  api.send = async (req) => {
+    const result = await send(req);
+    if (
+      cut === undefined &&
+      new URL(req.url).searchParams.get("method") === "precreate"
+    ) {
+      cut = api.calls.length;
+      plugin.app.vault.configDir = "PersonalSettings";
+    }
+    return result;
+  };
+  await click("确认同步");
+  assert.ok(cut);
+  assert.equal(api.calls.length, cut);
+  assert.equal(JSON.stringify(state().base), before);
+  assert.match(display.join(" "), /配置目录/);
+  plugin.onunload();
+});
 test("mobile network: mixed upload interrupted before commit survives a cellular note download without duplicate uploads", async () => {
   const { click, plugin, nav, state, api, id, display } = await networkDialog(
     "notes",
@@ -1199,47 +1483,62 @@ async function desktopArchive(kit) {
   };
 }
 if (process.env.QINGZHU_UPGRADE_REPLAY === "1")
-  test("cross-ID: keep the desktop upload archive and latest point through upgrade and rollback", async () => {
-    const { packaged } = require("./fake.cjs");
-    const previous = packaged("0.8.38");
-    const old = await desktopArchive(previous);
-    await old.publish();
-    const before = structuredClone(old.current());
-    const original = old.secret();
-    old.plugin.onunload();
-    const open = async (kit) => {
-      const ui = launch({ kit });
-      ui.host.desktopRequire = old.host.desktopRequire;
-      ui.plugin.app = old.plugin.app;
-      old.v.adapter.read = async () => JSON.stringify([kit.manifest.id]);
-      ui.plugin.center();
-      await ui.plugin.active.ready;
-      assert(ui.actions.has("立即上传"), ui.display.join(" "));
-      assert(!ui.actions.has("查看同步差异"));
-      assert.equal(old.secret(), original);
-      ui.plugin.active.connect = async () => old.drive;
-      return ui;
-    };
-    old.api.calls.length = 0;
-    const next = await open(packaged(manifest.version));
-    assert.deepEqual(structuredClone(old.current()), before);
-    assert.equal(old.api.calls.length, 0);
-    await old.v.process(old.v.getFileByPath("Note.md"), () => "after upgrade");
-    for (const step of ["立即上传", "核对云端", "确认上传"])
-      await next.actions.get(step)();
-    assert.match(next.display.join(" "), /上传完成/);
-    const saved = structuredClone(old.current());
-    assert.notEqual(saved.last, before.last);
-    assert.deepEqual(saved, { ...before, last: saved.last });
-    next.plugin.onunload();
-    const rollback = await open(previous);
-    assert.deepEqual(structuredClone(old.current()), saved);
-    await rollback.actions.get("找回存档")();
-    await rollback.actions.get("查看恢复点")();
-    for (const point of [before, saved])
-      assert(rollback.display.join(" ").includes(point.last.slice(0, 12)));
-    rollback.plugin.onunload();
-  });
+  for (const oldVersion of [
+    "0.8.35",
+    "0.8.38",
+    "0.8.39",
+    "0.8.40",
+    "0.8.41",
+    "0.8.42",
+  ])
+    test(
+      oldVersion +
+        ": keep the desktop upload archive and latest point through upgrade and rollback",
+      async () => {
+        const { packaged } = require("./fake.cjs");
+        const previous = packaged(oldVersion);
+        const old = await desktopArchive(previous);
+        await old.publish();
+        const before = structuredClone(old.current());
+        const original = old.secret();
+        old.plugin.onunload();
+        const open = async (kit) => {
+          const ui = launch({ kit });
+          ui.host.desktopRequire = old.host.desktopRequire;
+          ui.plugin.app = old.plugin.app;
+          old.v.adapter.read = async () => JSON.stringify([kit.manifest.id]);
+          ui.plugin.center();
+          await ui.plugin.active.ready;
+          assert(ui.actions.has("立即上传"), ui.display.join(" "));
+          assert(!ui.actions.has("查看同步差异"));
+          assert.equal(old.secret(), original);
+          ui.plugin.active.connect = async () => old.drive;
+          return ui;
+        };
+        old.api.calls.length = 0;
+        const next = await open(packaged(manifest.version));
+        assert.deepEqual(structuredClone(old.current()), before);
+        assert.equal(old.api.calls.length, 0);
+        await old.v.process(
+          old.v.getFileByPath("Note.md"),
+          () => "after upgrade",
+        );
+        for (const step of ["立即上传", "核对云端", "确认上传"])
+          await next.actions.get(step)();
+        assert.match(next.display.join(" "), /上传完成/);
+        const saved = structuredClone(old.current());
+        assert.notEqual(saved.last, before.last);
+        assert.deepEqual(saved, { ...before, last: saved.last });
+        next.plugin.onunload();
+        const rollback = await open(previous);
+        assert.deepEqual(structuredClone(old.current()), saved);
+        await rollback.actions.get("找回存档")();
+        await rollback.actions.get("查看恢复点")();
+        for (const point of [before, saved])
+          assert(rollback.display.join(" ").includes(point.last.slice(0, 12)));
+        rollback.plugin.onunload();
+      },
+    );
 test("desktop archive: fresh unbound client can find and read a rolled upload using only the cloud", async () => {
   const { Drive, Http, utf8 } = require("./fake.cjs");
   const source = await desktopArchive();
@@ -1293,6 +1592,73 @@ test("desktop archive: fresh unbound client can find and read a rolled upload us
   assert.deepEqual(structuredClone(storage), before);
   assert.equal(journal.size, 0);
   assert(!actions.has("立即上传") && !actions.has("查看同步差异"));
+  plugin.onunload();
+});
+test("desktop archive: unbound recovery rejects a changed local or remote account after preview", async () => {
+  const { utf8 } = require("./fake.cjs");
+  const source = await desktopArchive();
+  const { api } = source;
+  await source.publish();
+  source.plugin.onunload();
+  const { plugin, host, storage, journal, click, actions, display, secret } =
+    await connected();
+  storage.delete(uploadSlot);
+  const session = {
+    ...JSON.parse(secret()),
+    owner: "11",
+    access: "fake-access",
+    expires: Date.now() + 600000,
+  };
+  const v = plugin.app.vault;
+  await v.createBinary("Note.md", utf8("local").buffer);
+  const before = structuredClone(storage);
+  plugin.app.secretStorage.getSecret = () => JSON.stringify(session);
+  api.calls.length = 0;
+  let changed = false;
+  host.requestUrl = async (req) => {
+    const response = await api.send(req);
+    if (changed && new URL(req.url).searchParams.get("method") === "uinfo")
+      return { status: 200, json: { uk: 22 } };
+    return response;
+  };
+  for (const scenario of ["local", "remote", "original"]) {
+    actions.clear();
+    plugin.active.home();
+    await click("找回存档");
+    await click("查看恢复点");
+    await click("查看摘要");
+    const prior = api.calls.length;
+    if (scenario === "local") session.owner = "22";
+    changed = scenario === "remote";
+    await click("确认还原到新目录");
+    assert.deepEqual(structuredClone(storage), before);
+    assert.equal(journal.size, 0);
+    assert.equal(
+      new TextDecoder().decode(v.getFileByPath("Note.md").data),
+      "local",
+    );
+    if (scenario === "original") break;
+    if (changed) {
+      assert.match(display.join(" "), /百度账号已变化/);
+      assert.equal(api.calls.length, prior + 1);
+      assert.equal(
+        new URL(api.calls.at(-1).url).searchParams.get("method"),
+        "uinfo",
+      );
+    } else {
+      assert.match(display.join(" "), /连接、用途或平台已变化/);
+      assert.equal(api.calls.length, prior);
+    }
+    assert.equal(v.entries.size, 1);
+    assert.equal(v.dirs.size, 0);
+    session.owner = "11";
+    changed = false;
+  }
+  assert.match(display.join(" "), /已还原到库内隐藏目录/);
+  assert.equal(v.entries.size, 4);
+  const copy = v.getFiles().find((f) => f.path.endsWith("/Note.md"));
+  assert.equal(new TextDecoder().decode(copy.data), "test");
+  assert(api.calls.length && api.calls.every((req) => req.method === "GET"));
   plugin.onunload();
 });
 test("desktop archive: lost reply during cleanup resumes via guarded journal without uploading edits", async () => {
@@ -1550,6 +1916,58 @@ for (const step of ["确认停用上传", "确认上传"])
       plugin.onunload();
     },
   );
+test("desktop recovery: partial write warns, stays isolated and cannot be overwritten", async () => {
+  const { click, publish, display, host, v, plugin, api, current } =
+    await desktopArchive();
+  await publish();
+  const saved = structuredClone(current());
+  const dir = ".qingzhu-recovered-v1-" + saved.last.slice(0, 24);
+  const io = host.desktopRequire("fs").promises;
+  const open = io.open;
+  let closed = 0;
+  io.open = async (...args) => {
+    const handle = await open(...args);
+    return {
+      ...handle,
+      async write(buffer, offset, length, position) {
+        if (position) throw Error("synthetic write failure");
+        return handle.write(buffer, offset, Math.min(length, 2), position);
+      },
+      async close() {
+        closed++;
+        await handle.close();
+      },
+    };
+  };
+  const restore = async () => {
+    await click("查看云端存档");
+    await click("查看摘要");
+    await click("确认还原到新目录");
+  };
+  api.calls.length = 0;
+  await restore();
+  assert.equal(closed, 1);
+  assert.match(display.join(" "), /还原中断.*可能不完整/);
+  assert(display.join(" ").includes(dir));
+  assert.doesNotMatch(display.join(" "), /已还原|synthetic write failure/);
+  const fragments = () =>
+    [...v.entries.values()].filter((f) => f.path.startsWith(dir + "/"));
+  assert.equal(fragments().length, 1);
+  const [fragment] = fragments();
+  assert.equal(new TextDecoder().decode(fragment.data), "te");
+  io.open = open;
+  await click("立即上传");
+  assert.match(display.join(" "), /3 个文件.*12 B/);
+  await click("返回首页");
+  await restore();
+  assert.match(display.join(" "), /已存在.*本次未写入/);
+  assert.equal(fragments().length, 1);
+  assert.equal(fragments()[0], fragment);
+  assert.equal(new TextDecoder().decode(fragment.data), "te");
+  assert.deepEqual(structuredClone(current()), saved);
+  assert(api.calls.every((req) => req.method === "GET"));
+  plugin.onunload();
+});
 test("desktop recovery refuses ambiguous platform and cannot fall back to overwriting writes", async () => {
   const { host, click, publish, display, v, plugin } = await desktopArchive();
   await publish();
@@ -2730,7 +3148,7 @@ for (const mobile of [false, true]) {
       assert.equal(state().pending, undefined);
       assert.equal(state().drafts.length, 0);
       [...dialogs][0].close();
-      await plugin.app.vault.process(file, (s) => s + "\nauto-819-7352\n");
+      await plugin.app.vault.process(file, (s) => s + "\nfixture-after\n");
       await plugin.automatic();
       assert.match(state().last, /上传 1，下载 0，待处理 0/);
       await plugin.automatic();
@@ -2856,6 +3274,94 @@ test("mobile: pending 0.8.2 edit waits for confirmation, then disabling auto can
   assert.equal(api.calls.length, calls);
   assert.deepEqual(timers, []);
 });
+for (const outcome of ["cancel", "missing", "success"]) {
+  test(
+    "reviewed deletion uses only host preferences after protecting the local file: " +
+      outcome,
+    async () => {
+      const {
+        fake,
+        Drive,
+        Http,
+        utf8,
+        localVersions,
+        readHistory,
+      } = require("./fake.cjs");
+      const pc = await connected();
+      const mobile = await connected(false, true);
+      const api = fake();
+      for (const ui of [pc, mobile]) {
+        const drive = new Drive(new Http(api.send, () => {}), {
+          root: api.root,
+          id: ui.id,
+          access: "fake-access",
+          name: "demo",
+        });
+        ui.storage.get(uploadSlot).id = pc.id;
+        if (ui === pc) {
+          await drive.initialize("demo");
+          await drive.channel(pc.id, true);
+        }
+        ui.plugin.active.connect = async () => drive;
+      }
+      const path = "remove.md";
+      await pc.plugin.app.vault.createBinary(path, utf8("keep me").buffer);
+      for (const ui of [pc, mobile]) {
+        await ui.click("查看同步差异");
+        await ui.click("确认同步");
+      }
+      const app = mobile.plugin.app;
+      const v = app.vault;
+      const file = v.getFileByPath(path);
+      assert(file);
+      pc.plugin.app.vault.entries.delete(path);
+      await pc.click("查看同步差异");
+      pc.dropdowns.get("本地删除 · " + path).change("delete");
+      await pc.click("确认同步");
+      const before = structuredClone(mobile.storage.get(uploadSlot).base);
+      let calls = 0;
+      if (outcome !== "missing")
+        app.fileManager = {
+          async trashFile(target) {
+            ++calls;
+            assert.equal(target, file);
+            const [history] = await localVersions(v, path);
+            assert(history?.protected);
+            assert.deepEqual((await readHistory(v, history)).data, file.data);
+            if (outcome === "cancel") return false;
+            v.entries.delete(target.path);
+            return true;
+          },
+        };
+      await mobile.click("查看同步差异");
+      const choice = mobile.dropdowns.get("远程删除 · " + path);
+      assert(choice, mobile.display.join(" "));
+      assert.equal(calls, 0);
+      choice.change(
+        choice.options.find(([, label]) => label.includes("本机删除偏好"))[0],
+      );
+      await mobile.click("确认同步");
+      assert.equal(calls, outcome === "missing" ? 0 : 1);
+      assert.equal(
+        !!v.getFileByPath(path),
+        outcome !== "success",
+        mobile.display.join(" "),
+      );
+      if (outcome !== "success")
+        assert.deepEqual(
+          structuredClone(mobile.storage.get(uploadSlot).base),
+          before,
+        );
+      else
+        assert.notDeepEqual(
+          structuredClone(mobile.storage.get(uploadSlot).base),
+          before,
+        );
+      pc.plugin.onunload();
+      mobile.plugin.onunload();
+    },
+  );
+}
 test("first confirmation, idle diff, upload, history, delete and old path in bundled center", async () => {
   const { fake, Drive, Http, utf8 } = require("./fake.cjs");
   const { click, dialogs, actions, display, plugin, id, storage } =
@@ -3198,6 +3704,29 @@ test("center defers a scheduled check and coalesces pending triggers on close", 
   assert.deepEqual(timers, []);
   [...dialogs][0].close();
   assert.deepEqual(timers, [10000]);
+  plugin.onunload();
+});
+test("settings search and classic settings share a single button without authorizing or opening on indexing", () => {
+  const { plugin, host, commands, dialogs, actions } = launch();
+  const tab = plugin.tab;
+  const defs = tab.getSettingDefinitions();
+  assert.equal(defs.length, 1);
+  assert(
+    defs[0].aliases.includes("百度网盘") &&
+      defs[0].aliases.includes("打开同步中心"),
+  );
+  assert.equal(dialogs.size, 0);
+  assert.equal(actions.size, 0);
+  defs[0].render(new host.Setting(tab.containerEl));
+  assert.deepEqual([...actions.keys()], ["打开同步中心"]);
+  actions.get("打开同步中心")();
+  commands.get("sync-center").callback();
+  assert.equal(dialogs.size, 1);
+  plugin.active.close();
+  actions.clear();
+  tab.display();
+  assert.deepEqual([...actions.keys()], ["打开同步中心"]);
+  assert.equal(dialogs.size, 0);
   plugin.onunload();
 });
 test("one dialog survives repeated open, closes on unload, command can reopen", () => {

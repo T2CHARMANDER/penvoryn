@@ -5,6 +5,8 @@ const {
   cleanup,
   entries,
   readHistory,
+  protectedStage,
+  retryHistory,
   localVersions,
   removeOrdinary,
   rollback,
@@ -199,6 +201,153 @@ test("no restore after a local edit or when archiving fails; no unsafe targets",
 });
 const save = (v, p, s, protectedCopy = false) =>
   archive(v, p, utf8(s).buffer, protectedCopy, noop);
+
+test("config: never inspect or modify history under the configuration folder", async (t) => {
+  const v = vault();
+  await save(v, "a.md", "keep");
+  const [record] = await entries(v);
+  const read = t.mock.method(v.adapter, "stat");
+  const exists = t.mock.method(v.adapter, "exists");
+  const list = t.mock.method(v.adapter, "list");
+  for (const config of [
+    root,
+    root + "/settings",
+    root.toUpperCase() + "\\settings",
+  ]) {
+    v.configDir = config;
+    await assert.rejects(entries(v), /配置目录/);
+    await assert.rejects(legacy(v, true), /配置目录/);
+    await assert.rejects(readHistory(v, record), /配置目录/);
+    await assert.rejects(removeOrdinary(v, record, "a.md", noop), /配置目录/);
+    await assert.rejects(cleanup(v, defaults, noop), /配置目录/);
+    await assert.rejects(save(v, "a.md", "no"), /配置目录/);
+  }
+  for (const op of [read, exists, list]) assert.equal(op.mock.callCount(), 0);
+  assert.deepEqual([...v.entries.keys()], [record.file]);
+  v.configDir = root + "-other";
+  assert.deepEqual((await readHistory(v, record)).data, utf8("keep").buffer);
+});
+
+test("config: recheck after each storage step before listing, reading or saving", async (t) => {
+  for (const [step, next] of [
+    ["exists", "mkdir"],
+    ["mkdir", "writeBinary"],
+    ["writeBinary", "readBinary"],
+    ["stat", "readBinary"],
+    ["exists", "list"],
+  ]) {
+    const v = vault();
+    if (step === "stat" || next === "list") await save(v, "a.md", "keep");
+    const [record] = await entries(v);
+    const actual = v.adapter[step];
+    v.adapter[step] = async (...args) => {
+      const result = await actual(...args);
+      v.configDir = "private";
+      return result;
+    };
+    const later = t.mock.method(v.adapter, next);
+    await assert.rejects(
+      step === "stat"
+        ? readHistory(v, record)
+        : next === "list"
+          ? entries(v)
+          : save(v, "private/n.md", "old"),
+      /配置目录/,
+    );
+    assert.equal(later.mock.callCount(), 0, step + " -> " + next);
+  }
+});
+
+test("config: stale callbacks cannot evict history, reuse a retry or move a legacy folder", async () => {
+  const v = vault();
+  const original = v.configDir;
+  const change = () => {
+    v.configDir = "switched";
+  };
+  const keep = await save(v, "a.md", "keep");
+  await save(v, "a.md", "newer");
+  const [record] = await entries(v);
+  const reuse = retryHistory(v, defaults);
+  await assert.rejects(removeOrdinary(v, record, "a.md", change), /配置目录/);
+  await assert.rejects(reuse("a.md", "target", "hash"), /配置目录/);
+  v.configDir = original;
+  await assert.rejects(
+    cleanup(v, { ...defaults, count: 1 }, (label) => {
+      if (!label) change();
+    }),
+    /配置目录/,
+  );
+  assert(v.entries.has(keep));
+  assert.equal(v.entries.size, 2);
+  v.configDir = original;
+  const dir = "BVS-History-" + uuid();
+  await v.createFolder(dir);
+  await assert.rejects(collectLegacy(v, [dir], change), /配置目录/);
+  assert(v.dirs.has(dir));
+  v.configDir = original;
+  const exists = v.adapter.exists;
+  v.adapter.exists = async (p) => {
+    if (p === root + "/" + dir) v.configDir = dir;
+    return exists(p);
+  };
+  await assert.rejects(relocate(v, dir, true), /配置目录/);
+  assert(v.dirs.has(dir));
+});
+
+test("config: a directory change during a failed expiry read stops the entire batch", async (t) => {
+  const v = vault();
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now - 31 * 86400000);
+  await save(v, "a.md", "first");
+  await save(v, "b.md", "second");
+  Date.now.mock.restore();
+  const read = v.adapter.readBinary;
+  let calls = 0;
+  v.adapter.readBinary = async (file) => {
+    if (++calls === 1) {
+      v.configDir = "new-config";
+      throw Error("interrupted");
+    }
+    return read(file);
+  };
+  await assert.rejects(cleanup(v, defaults, noop), /配置目录/);
+  assert.equal(calls, 1);
+  assert.equal(v.entries.size, 2);
+});
+
+test("config: switching while checking an existing protection cannot authorize replacement", async (t) => {
+  const v = vault();
+  const file = await save(v, "a.md", "old", true);
+  const read = t.mock.method(v.adapter, "readBinary");
+  await assert.rejects(
+    archive(v, "a.md", utf8("old").buffer, true, () => {
+      v.configDir = "other";
+    }),
+    /配置目录/,
+  );
+  assert.equal(read.mock.callCount(), 0);
+  assert.deepEqual([...v.entries.keys()], [file]);
+});
+
+test("config: do not remove a verified replacement stage after a configuration switch", async () => {
+  const v = vault({ "image.png": "new" });
+  const record = await save(v, "image.png", "old", true);
+  const stage = protectedStage(record, await digest(utf8("new").buffer));
+  await v.adapter.writeBinary(stage, utf8("old").buffer);
+  await assert.rejects(
+    cleanup(v, defaults, () => {
+      v.configDir = root;
+    }),
+    /配置目录/,
+  );
+  assert(v.entries.has(stage));
+  assert(v.entries.has(record));
+  v.configDir = "other";
+  await cleanup(v, defaults, noop);
+  assert(!v.entries.has(stage));
+  assert(v.entries.has(record));
+});
+
 test("default retention: 30 days, 10 per path and 500 MiB; exempt protected records", () => {
   const now = Date.now();
   const records = Array.from({ length: 12 }, (_, i) => ({
@@ -263,6 +412,30 @@ test("a corrupt newer version cannot crowd the only good copy out of a path's co
     [bad, good],
   );
   assert.deepEqual((await readHistory(v, list[1])).data, utf8("intact").buffer);
+});
+test("malformed history metadata blocks pruning even when the stored digest matches", async () => {
+  const v = vault();
+  await v.adapter.mkdir(root);
+  const path = "safe.md";
+  const group = await digest(utf8(path).buffer);
+  const time = Date.now() - (defaults.days + 1) * 86400000;
+  for (const extra of [{ id: {} }, { target: ["a".repeat(64)] }]) {
+    const header = { format: "bvs-local-1", kind: "n", time, path, ...extra };
+    const raw = utf8(JSON.stringify(header) + "\nsaved").buffer;
+    const file =
+      root +
+      "/n-" +
+      [time, raw.byteLength, group, await digest(raw)].join("-") +
+      ".bvh";
+    await v.adapter.writeBinary(file, raw);
+  }
+  const list = await entries(v);
+  assert.equal(list.length, 2);
+  for (const record of list) {
+    await assert.rejects(readHistory(v, record), /校验/);
+  }
+  await assert.rejects(cleanup(v, defaults, noop), /校验/);
+  assert.deepEqual(await entries(v), list);
 });
 test("a truncated attachment cannot consume the budget and evict another path", async (t) => {
   const v = vault();
@@ -376,4 +549,9 @@ test("local retention policy roundtrips and rejects invalid input", () => {
   assert.deepEqual(policy(app), next);
   assert.throws(() => savePolicy(app, { ...next, days: NaN }));
   assert.deepEqual(policy(app), next);
+  for (const damaged of ["bad", [], 0, { days: "8" }, { protectedMiB: 0 }]) {
+    app.value = damaged;
+    assert.throws(() => policy(app), /历史设置/);
+    assert.deepEqual(app.value, damaged);
+  }
 });

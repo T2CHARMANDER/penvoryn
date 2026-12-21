@@ -1,4 +1,4 @@
-import { digest, ensure, MAX, utf8, validId } from "./core";
+import { digest, ensure, isList, isRecord, MAX, utf8, validId } from "./core";
 import type { Binding } from "./sync";
 import type { Drive } from "./baidu/drive";
 
@@ -11,28 +11,38 @@ export type Draft = {
 };
 export const grace = 86400000;
 const hex = (v: unknown) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+function validDraft(d: unknown): d is Draft {
+  return (
+    isRecord(d) &&
+    validId(d.rev) &&
+    typeof d.retired === "number" &&
+    Number.isSafeInteger(d.retired) &&
+    d.retired >= 0 &&
+    hex(d.proof) &&
+    isList(d.files) &&
+    d.files.length > 0 &&
+    d.files.every(
+      (f): f is Body =>
+        isRecord(f) &&
+        typeof f.path === "string" &&
+        hex(f.hash) &&
+        typeof f.size === "number" &&
+        Number.isSafeInteger(f.size) &&
+        f.size > 0 &&
+        f.size <= MAX &&
+        (f.number === undefined
+          ? d.retired === 0
+          : typeof f.number === "number" &&
+            Number.isSafeInteger(f.number) &&
+            f.number > 0),
+    ) &&
+    new Set(d.files.map((f) => f.path)).size === d.files.length
+  );
+}
 export function validDrafts(value: unknown): value is Draft[] {
   return (
-    Array.isArray(value) &&
-    value.every(
-      (d: Draft) =>
-        validId(d?.rev) &&
-        Number.isSafeInteger(d.retired) &&
-        d.retired >= 0 &&
-        hex(d.proof) &&
-        Array.isArray(d.files) &&
-        d.files.length > 0 &&
-        d.files.every(
-          (f) =>
-            typeof f?.path === "string" &&
-            hex(f.hash) &&
-            Number.isSafeInteger(f.size) &&
-            f.size > 0 &&
-            f.size <= MAX &&
-            (!d.retired || (Number.isSafeInteger(f.number) && f.number! > 0)),
-        ) &&
-        new Set(d.files.map((f) => f.path)).size === d.files.length,
-    ) &&
+    isList(value) &&
+    value.every(validDraft) &&
     new Set(value.map((d) => d.rev)).size === value.length
   );
 }

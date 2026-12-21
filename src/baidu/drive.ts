@@ -1,16 +1,50 @@
 import { md5 } from "@noble/hashes/legacy.js";
 import type { ArchiveStore } from "../archive";
-import { Failure, ensure, utf8, uuid, hex, validId, MAX, json } from "../core";
+import {
+  Failure,
+  ensure,
+  utf8,
+  uuid,
+  hex,
+  validId,
+  MAX,
+  json,
+  digest,
+  hasControl,
+  isRecord,
+  isList,
+} from "../core";
 import { ApiError, Http, trusted, validateRoot } from "./auth";
-import { inventory } from "../obsidian/vault-preview";
-import { digest } from "../core";
-type Entry = {
-  server_filename: string;
-  path: string;
-  isdir: number;
-  size: number;
-  fs_id: number | string;
-};
+import { isSyncPath } from "../obsidian/vault-preview";
+type Entry =
+  | { path: string; isdir: 1 }
+  | { path: string; isdir: 0; size: number; fs_id: number | string };
+
+// Directory rows can omit file metadata. Never coerce unknown values
+// (for example [123]) into a file ID or retain the rest of the API payload.
+function entry(row: Record<string, unknown>): Entry | undefined {
+  const { path, isdir, size, fs_id } = row;
+  if (typeof path !== "string") return;
+  if (isdir === 1) return { path, isdir };
+  if (
+    isdir === 0 &&
+    typeof size === "number" &&
+    (typeof fs_id === "number" || typeof fs_id === "string")
+  )
+    return { path, isdir, size, fs_id };
+}
+function confirmedDelete(response: Record<string, unknown>, path: string) {
+  const { errno, taskid, info } = response;
+  if (errno !== 0 || taskid) return false;
+  if (info === undefined) return true;
+  return (
+    isList(info) &&
+    info.length === 1 &&
+    isRecord(info[0]) &&
+    info[0].errno === 0 &&
+    (info[0].path === undefined || info[0].path === path)
+  );
+}
 type Params = Record<string, string>;
 const base = "https://pan.baidu.com/rest/2.0/xpan/";
 export const ARCHIVE_ROOT_LIMIT = 10;
@@ -39,7 +73,8 @@ export function vaultName(value: string) {
   ensure(
     name.length &&
       Array.from(name).length <= 80 &&
-      !/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/.test(name),
+      !hasControl(name) &&
+      !/[\x7f-\x9f\u2028-\u202e\u2066-\u2069]/.test(name),
     "请填写 1 至 80 个字符的远程库名称，不能含控制字符。",
   );
   return name;
@@ -65,7 +100,7 @@ export function vaultOptions(
     return [id, id.slice(0, n) + " · " + name];
   });
 }
-function info(file: Entry, path: string) {
+function info(file: Entry | undefined, path: string) {
   ensure(
     file?.path === path &&
       file.isdir === 0 &&
@@ -136,10 +171,10 @@ export class Drive {
       web: "0",
     });
     ensure(
-      Array.isArray(data.list) && data.list.length <= 100,
+      isList(data.list) && data.list.length <= 100,
       "百度目录响应不完整。",
     );
-    return data.list as Entry[];
+    return data.list;
   }
   private async list(dir: string, missing = false, onInvalidRow?: () => void) {
     const found = new Map<string, Entry>();
@@ -158,15 +193,16 @@ export class Drive {
           return found;
         throw e;
       }
-      for (const item of page) {
-        const n = item?.server_filename;
+      for (const row of page) {
+        const n = isRecord(row) ? row.server_filename : undefined;
+        const item = isRecord(row) ? entry(row) : undefined;
         const valid =
           typeof n === "string" &&
           n.length > 0 &&
           !n.includes("/") &&
+          item &&
           item.path === dir + "/" + n &&
-          !found.has(n) &&
-          (item.isdir === 1 || item.isdir === 0);
+          !found.has(n);
         // Only read-only archive recovery may salvage individual listing rows.
         if (!valid && onInvalidRow) {
           onInvalidRow();
@@ -182,7 +218,10 @@ export class Drive {
   private async mkdir(path: string, exclusive = false) {
     try {
       const r = await this.api("create", {}, { path, isdir: "1", rtype: "0" });
-      ensure(!r.path || r.path === path, "百度返回了不同目录，已停止。");
+      ensure(
+        r.path === undefined || r.path === path,
+        "百度返回了不同目录，已停止。",
+      );
     } catch (e) {
       if (exclusive || !(e instanceof ApiError && e.code === -8)) throw e;
     }
@@ -194,10 +233,13 @@ export class Drive {
       dlink: "1",
       fsids: JSON.stringify([id]),
     });
-    ensure(Array.isArray(r.list) && r.list.length === 1);
+    ensure(isList(r.list) && r.list.length === 1);
     const meta = r.list[0];
+    ensure(isRecord(meta));
     ensure(
-      info(meta, path) === id && meta.size === item.size,
+      item.isdir === 0 &&
+        info(entry(meta), path) === id &&
+        meta.size === item.size,
       "远端文件已变化，请刷新。",
     );
     const url = trusted(meta.dlink);
@@ -214,7 +256,7 @@ export class Drive {
     bytes: ArrayBuffer,
     replaceNameOf?: string,
     beforeCommit?: () => Promise<void>,
-  ): Promise<Partial<Entry> | undefined> {
+  ) {
     ensure(bytes.byteLength > 0 && bytes.byteLength <= MAX);
     if (replaceNameOf !== undefined)
       ensure(path === this.dir(replaceNameOf) + "/" + aliasFile);
@@ -228,14 +270,17 @@ export class Drive {
     };
     const r = await this.api("precreate", {}, { ...spec, autoinit: "1" });
     if (r.return_type === 2) {
-      ensure(!r.info?.path || r.info.path === path);
+      if (r.info === undefined) return;
+      ensure(
+        isRecord(r.info) && (r.info.path === undefined || r.info.path === path),
+      );
       return r.info;
     }
     ensure(
       r.return_type === 1 &&
         typeof r.uploadid === "string" &&
         r.uploadid &&
-        Array.isArray(r.block_list) &&
+        isList(r.block_list) &&
         (r.block_list.length === 0 ||
           (r.block_list.length === 1 && r.block_list[0] === 0)),
       "百度返回了无效的分片计划。",
@@ -267,7 +312,7 @@ export class Drive {
       { ...spec, uploadid: r.uploadid },
     );
     ensure(
-      !result.path || result.path === path,
+      result.path === undefined || result.path === path,
       "百度返回了不同文件，已停止。",
     );
     return result;
@@ -290,26 +335,31 @@ export class Drive {
     const { raw, alias } = await this.readIdentity(id);
     const meta = json(raw);
     ensure(
-      meta?.format === "baidu-vault-sync" &&
+      isRecord(meta) &&
+        meta.format === "baidu-vault-sync" &&
         meta.layoutVersion === 1 &&
         meta.vaultId === id &&
         typeof meta.displayName === "string" &&
         meta.displayName.trim(),
       "不是有效的远程仓库。",
     );
-    if (!alias) return { name: String(meta.displayName), renamed: false };
-    ensure(alias.size <= 2048, "远程库名称文件过大，未改动。");
+    if (!alias) return { name: meta.displayName, renamed: false };
+    ensure(
+      alias.isdir === 0 && alias.size <= 2048,
+      "远程库名称文件过大，未改动。",
+    );
     const display = json(
       await this.download(alias, this.dir(id) + "/" + aliasFile),
     );
     ensure(
-      display?.format === "bvs-display-1" &&
+      isRecord(display) &&
+        display.format === "bvs-display-1" &&
         display.id === id &&
         typeof display.name === "string" &&
         vaultName(display.name) === display.name,
       "远程库名称文件不匹配，未改动。",
     );
-    return { name: String(display.name), renamed: true };
+    return { name: display.name, renamed: true };
   }
   async identity(id: string) {
     return (await this.details(id)).name;
@@ -402,7 +452,8 @@ export class Drive {
     if (page.length !== known.size - start) return true;
     const seen = new Set<string>();
     for (const e of page) {
-      const name = e?.server_filename;
+      if (!isRecord(e)) return true;
+      const name = e.server_filename;
       if (
         typeof name !== "string" ||
         !/^[a-f0-9]{64}\.json$/.test(name) ||
@@ -438,8 +489,10 @@ export class Drive {
     }
     ensure(
       quota.errno === 0 &&
+        typeof quota.total === "number" &&
         Number.isSafeInteger(quota.total) &&
         quota.total >= 0 &&
+        typeof quota.used === "number" &&
         Number.isSafeInteger(quota.used) &&
         quota.used >= 0 &&
         quota.used <= quota.total,
@@ -491,7 +544,8 @@ export class Drive {
       for (const [name, item] of current) {
         const old = previous?.get(name);
         ensure(
-          old &&
+          old?.isdir === 0 &&
+            item.isdir === 0 &&
             old.size === item.size &&
             info(old, old.path) === info(item, root + "/" + name),
           staleRoots,
@@ -583,6 +637,7 @@ export class Drive {
     };
     const acknowledged = new Map<string, { number: number; size: number }>();
     const remember = (kind: "block" | "root", id: string, item: Entry) => {
+      ensure(item.isdir === 0);
       if (kind === "root") acknowledged.clear();
       else
         acknowledged.set(id, { number: Number(item.fs_id), size: item.size });
@@ -611,8 +666,10 @@ export class Drive {
     // Keep the identity verified by the reference walk across relists and
     // successive deletions. A refreshed directory alone is not a new proof.
     const verifiedRoots = new Map<string, string>();
-    const signature = (item: Entry, path: string) =>
-      info(item, path) + ":" + item.size;
+    const signature = (item: Entry, path: string) => {
+      ensure(item.isdir === 0);
+      return info(item, path) + ":" + item.size;
+    };
     // The caller has already proved the retained chain and non-reachability.
     // Baidu deletes by path, not fs_id. Never act on cached listings or on a
     // changed candidate, and never batch, retry or recursively delete here.
@@ -626,17 +683,21 @@ export class Drive {
       const removingRoot = kind === "root";
       ensure(
         write &&
-          Array.isArray(expectedRoots) &&
+          isList(expectedRoots) &&
           expectedRoots.length === ARCHIVE_ROOT_LIMIT + Number(removingRoot),
         stale,
       );
-      const expected = new Set(expectedRoots);
+      const expected = new Set<string>();
+      for (const key of expectedRoots) {
+        ensure(typeof key === "string", stale);
+        address("root", key);
+        expected.add(key);
+      }
       ensure(
         expected.size === expectedRoots.length &&
           (!removingRoot || expected.has(id)),
         stale,
       );
-      for (const key of expected) address("root", key);
       ensure(!archiveWriters.has(folder), "已有存档正在上传，稍后重试。");
       archiveWriters.add(folder);
       const known = new Map<string, string>();
@@ -687,16 +748,7 @@ export class Drive {
           { opera: "delete" },
           { async: "0", filelist: JSON.stringify([full]) },
         );
-        ensure(
-          r.errno === 0 &&
-            !r.taskid &&
-            (r.info === undefined ||
-              (Array.isArray(r.info) &&
-                r.info.length === 1 &&
-                r.info[0]?.errno === 0 &&
-                (r.info[0].path === undefined || r.info[0].path === full))),
-          "网盘未确认存档清理，请重新检查。",
-        );
+        ensure(confirmedDelete(r, full), "网盘未确认存档清理，请重新检查。");
         if (removingRoot) expected.delete(id);
         ensure(!(await locate()), "存档对象仍可见，请重新检查。");
       } finally {
@@ -790,7 +842,7 @@ export class Drive {
               const addr = address("block", key);
               const entry = await lookup(addr);
               ensure(
-                entry &&
+                entry?.isdir === 0 &&
                   info(entry, addr.full) === receipt.number &&
                   entry.size === receipt.size,
                 "已核验的电脑存档对象发生变化，请重新检查。",
@@ -827,7 +879,7 @@ export class Drive {
           if (creatingDir) await checkCurrentRoots();
           // Never replace. A concurrent writer can win after the listing.
           let added = true;
-          let reply: Partial<Entry> | undefined;
+          let reply: Record<string, unknown> | undefined;
           // A lost precreate/create response can still mean bytes were
           // written. Reserve first; only a definite collision refunds it.
           remaining = remaining! - bytes.byteLength;
@@ -842,27 +894,16 @@ export class Drive {
           } catch (error) {
             if (!(error instanceof ApiError && error.code === -8)) throw error;
             added = false;
-            remaining = remaining! + bytes.byteLength;
+            remaining += bytes.byteLength;
             sinceQuota = quotaInterval;
           }
           // A full create reply can identify the object directly. It is not
           // evidence of success until filemetas and the downloaded bytes agree.
-          if (
-            reply?.path === full &&
-            reply.fs_id != null &&
-            reply.size != null &&
-            reply.isdir === 0
-          ) {
-            const item = {
-              path: full,
-              server_filename: file,
-              fs_id: reply.fs_id,
-              size: reply.size,
-              isdir: reply.isdir,
-            };
-            await verified(item, full, id);
-            entries.set(file, item);
-            remember(kind, id, item);
+          const created = reply && entry(reply);
+          if (created?.path === full && created.isdir === 0) {
+            await verified(created, full, id);
+            entries.set(file, created);
+            remember(kind, id, created);
           } else {
             const refreshed = await scan(dir);
             const item = refreshed.get(file);
@@ -877,10 +918,10 @@ export class Drive {
               [...entries].some(([key, old]) => {
                 const current = refreshed.get(key);
                 return (
-                  !current ||
+                  current?.isdir !== 0 ||
+                  old.isdir !== 0 ||
                   current.fs_id !== old.fs_id ||
-                  current.size !== old.size ||
-                  current.isdir !== 0
+                  current.size !== old.size
                 );
               })
             )
@@ -922,13 +963,7 @@ export class Drive {
       return name + ".json";
     };
     const object = (rev: string, path: string) => {
-      ensure(
-        validId(rev) &&
-          inventory({
-            configDir: ".obsidian",
-            getFiles: () => [{ path, stat: { size: 1 } }],
-          }).accepted.length === 1,
-      );
+      ensure(validId(rev) && isSyncPath(path));
       return files + "/" + rev + "/" + path;
     };
     const read = async (path: string) => {
@@ -956,7 +991,10 @@ export class Drive {
       removed: async () => {
         const removed = new Set<string>();
         for (const [name, item] of await this.list(receipts, true)) {
-          ensure(/^[0-9a-f]{64}\.json$/.test(name), "云端清理回执目录异常。");
+          ensure(
+            item.isdir === 0 && /^[0-9a-f]{64}\.json$/.test(name),
+            "云端清理回执目录异常。",
+          );
           const key =
             id +
             ":" +
@@ -974,15 +1012,16 @@ export class Drive {
           ensure(record(await digest(raw)) === name, "清理回执校验失败。");
           const receipt = json(raw);
           ensure(
-            receipt?.v === 1 &&
+            isRecord(receipt) &&
+              receipt.v === 1 &&
               receipt.vault === id &&
-              Array.isArray(receipt.items) &&
+              isList(receipt.items) &&
               receipt.items.length > 0 &&
               receipt.items.length <= 20,
           );
           const verified: string[] = [];
           for (const pair of receipt.items) {
-            ensure(Array.isArray(pair) && pair.length === 2);
+            ensure(isList(pair) && pair.length === 2);
             const [commit, path] = pair;
             ensure(
               typeof commit === "string" &&
@@ -1050,6 +1089,7 @@ export class Drive {
         const full = object(rev, path);
         const item = await locate(full);
         if (!item) return null;
+        ensure(item.isdir === 0);
         const number = info(item, full);
         // A verified mismatch is neither a missing object nor a transport
         // failure. Never downgrade a failed lookup or partial read to either.
@@ -1076,7 +1116,9 @@ export class Drive {
         const sameObject = async () => {
           const item = await locate(full);
           ensure(
-            item && info(item, full) === expected && item.size === body.size,
+            item?.isdir === 0 &&
+              info(item, full) === expected &&
+              item.size === body.size,
             "旧文件已变化，未清理。",
           );
           return item;
@@ -1095,16 +1137,7 @@ export class Drive {
           { opera: "delete" },
           { async: "0", filelist: JSON.stringify([full]) },
         );
-        ensure(
-          r.errno === 0 &&
-            !r.taskid &&
-            (!r.info ||
-              (Array.isArray(r.info) &&
-                r.info.length === 1 &&
-                r.info[0].errno === 0 &&
-                (r.info[0].path === undefined || r.info[0].path === full))),
-          "网盘未确认清理，请重新检查。",
-        );
+        ensure(confirmedDelete(r, full), "网盘未确认清理，请重新检查。");
         ensure(!(await locate(full)), "文件仍可见，停止清理并请稍后复查。");
       },
       list: async () => {

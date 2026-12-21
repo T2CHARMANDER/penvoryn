@@ -17,7 +17,7 @@ const next = { head: "3".repeat(64), candidates: ["4".repeat(64)] };
 const noop = () => {};
 function load(indexedDB) {
   const mod = { exports: {} };
-  new Function("module", "globalThis", code)(mod, { indexedDB });
+  new Function("module", "window", code)(mod, { indexedDB });
   return mod.exports.rotationLog;
 }
 test("rolling log: 50,001 candidates, reopen, replace and clear only this upload id", async () => {
@@ -85,6 +85,28 @@ test("rolling log: unavailable storage, damaged values, rejected or silently ign
     await assert.rejects(log.read());
   }
 });
+test("rolling log: non-Error callback failures never leak host text or commit", async () => {
+  for (const phase of ["upgrade", "success:put"]) {
+    let stop = false;
+    const { indexedDB, entries } = fake({
+      step(event) {
+        if (event === phase) stop = true;
+      },
+    });
+    const log = load(indexedDB)(id, () => {
+      if (stop) throw "private-host-message";
+    });
+    await assert.rejects(
+      log.write(first),
+      (error) =>
+        error instanceof Error &&
+        /清理记录/.test(error.message) &&
+        !error.message.includes("private-host-message"),
+    );
+    assert.equal(entries.size, 0);
+  }
+});
+
 test("rolling log: stale read and stale deletion never consume a pending recovery", async () => {
   for (const when of ["success:get", "success:delete"]) {
     let attached = true;

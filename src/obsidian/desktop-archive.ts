@@ -81,7 +81,8 @@ export function archivePreview(vault: Vault, desktop = false) {
 
       const valid = () =>
         ensure(
-          stamp.file === file &&
+          vault.configDir === configDir &&
+            stamp.file === file &&
             file.path === path &&
             file.stat.size === stamp.size &&
             file.stat.mtime === stamp.time,
@@ -96,11 +97,7 @@ export function archivePreview(vault: Vault, desktop = false) {
             ? () =>
                 stream.read(path, stamp.size, stamp.time, () => {
                   valid();
-                  ensure(
-                    configDir === vault.configDir &&
-                      vault.getFileByPath(path) === file,
-                    stale,
-                  );
+                  ensure(vault.getFileByPath(path) === file, stale);
                 })
             : undefined,
         read: async () => {

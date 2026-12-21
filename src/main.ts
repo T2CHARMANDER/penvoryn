@@ -30,32 +30,18 @@ import {
   applyBatches,
   needsDecision,
 } from "./sync";
-import { Failure, ensure } from "./core";
+import { Failure, ensure, validId } from "./core";
 import { Center } from "./ui/center";
 import { policy, cleanup } from "./history";
 import { brand, checkExclusive, instanceKey } from "./identity";
 import { ImagePreview, keepImageTab } from "./obsidian/image-preview";
-import { exclusions } from "./obsidian/vault-preview";
+import { exclusions, pinConfig } from "./obsidian/vault-preview";
 import {
   mobileLink,
   networkScope,
   networkSession,
   NetworkPause,
 } from "./mobile-network";
-
-function showStatus(el: HTMLElement, app: App, minimum: string) {
-  el.addClass("bvs-panel");
-  const supported = requireApiVersion(minimum);
-  const secrets =
-    supported &&
-    typeof app.secretStorage?.getSecret === "function" &&
-    typeof app.secretStorage?.setSecret === "function";
-  if (!secrets)
-    el.createEl("p", {
-      cls: "bvs-warning",
-      text: "凭证存储不可用。请检查 Obsidian 版本，至少需要 " + minimum + "。",
-    });
-}
 
 class SyncSettings extends PluginSettingTab {
   constructor(
@@ -64,24 +50,51 @@ class SyncSettings extends PluginSettingTab {
   ) {
     super(app, sync);
   }
+  private centerRow() {
+    const { name, version, minAppVersion } = this.sync.manifest;
+    const desc =
+      "请勿同时启用旧版或 Baidu Vault Sync。查看同步差异或管理本库用途。";
+    return {
+      name: name + " v" + version,
+      desc,
+      aliases: ["打开同步中心", "百度网盘", "同步设置", "上传", "恢复", "Sync"],
+      render: (setting: Setting) => {
+        if (
+          !requireApiVersion(minAppVersion) ||
+          typeof this.app.secretStorage?.getSecret !== "function" ||
+          typeof this.app.secretStorage?.setSecret !== "function"
+        )
+          setting.setDesc(
+            "凭证存储不可用。请检查 Obsidian 版本，至少需要 " +
+              minAppVersion +
+              "。" +
+              desc,
+          );
+        setting.addButton((b) =>
+          b
+            .setButtonText("打开同步中心")
+            .setCta()
+            .onClick(() => this.sync.center()),
+        );
+      },
+    };
+  }
+  getSettingDefinitions() {
+    return [this.centerRow()];
+  }
+  // Obsidian before 1.13 only calls display().
   display() {
     this.containerEl.empty();
-    showStatus(this.containerEl, this.app, this.sync.manifest.minAppVersion);
-    new Setting(this.containerEl)
-      .setName(this.sync.manifest.name + " v" + this.sync.manifest.version)
-      .setDesc(
-        "请勿同时启用旧版或 Baidu Vault Sync。查看同步差异或管理本库用途。",
-      )
-      .addButton((b) =>
-        b
-          .setButtonText("打开同步中心")
-          .setCta()
-          .onClick(() => this.sync.center()),
-      );
+    const row = this.centerRow();
+    row.render(
+      new Setting(this.containerEl).setName(row.name).setDesc(row.desc),
+    );
   }
 }
 
 export default class PenvorynPlugin extends Plugin {
+  // Match the visibility listener to the lifetime of this plugin, not a popout.
+  private readonly hostDocument = window.document;
   private active?: Center;
   private running = false;
   private off = false;
@@ -103,7 +116,7 @@ export default class PenvorynPlugin extends Plugin {
       this.off ||
       this.running ||
       this.active ||
-      document.hidden ||
+      this.hostDocument.hidden ||
       !navigator.onLine ||
       this.timer !== undefined ||
       this.recheckAfterOutage ||
@@ -122,7 +135,7 @@ export default class PenvorynPlugin extends Plugin {
   private lastError = "";
   private readonly slots = new ReadSlots();
   private warnOnce(message: string) {
-    if (document.hidden || message === this.lastError) return;
+    if (this.hostDocument.hidden || message === this.lastError) return;
     this.lastError = message;
     new Notice(message);
   }
@@ -183,7 +196,7 @@ export default class PenvorynPlugin extends Plugin {
     }
     if (
       this.off ||
-      document.hidden ||
+      this.hostDocument.hidden ||
       !navigator.onLine ||
       Date.now() < this.cooldownUntil ||
       !this.app.workspace.layoutReady
@@ -238,14 +251,20 @@ export default class PenvorynPlugin extends Plugin {
         this.retrySeconds = 0;
       }
       const active = () =>
-        ensure(!this.off && !document.hidden, "同步已暂停。");
+        ensure(!this.off && !this.hostDocument.hidden, "同步已暂停。");
+      const checkConfig = pinConfig(this.app.vault);
+      const checkRequest = () => {
+        checkConfig();
+        network.check();
+      };
       const guard = () => {
         active();
-        network.check();
+        checkRequest();
       };
       await checkExclusive(this.app.vault);
       guard();
-      const instance = this.app.loadLocalStorage(instanceKey);
+      const instance: unknown = this.app.loadLocalStorage(instanceKey);
+      ensure(validId(instance), "本机授权标识异常，已停止自动同步。");
       const account = new Account(
         this.app.secretStorage,
         new Http(
@@ -259,7 +278,7 @@ export default class PenvorynPlugin extends Plugin {
                 : 60000,
             ),
           this.slots,
-          network.check,
+          checkRequest,
         ),
         instance,
       );
@@ -412,7 +431,7 @@ export default class PenvorynPlugin extends Plugin {
         !(e instanceof ReadResponseError)
       )
         this.recheckAfterOutage = true;
-      if (document.hidden && e instanceof ReadFailure) return;
+      if (this.hostDocument.hidden && e instanceof ReadFailure) return;
       if (e instanceof LocalChange) {
         this.fingerprints.invalidate();
         this.problem = stamp + "本机文件有变化，将在前台重新检查。";
@@ -457,7 +476,7 @@ export default class PenvorynPlugin extends Plugin {
         this.cooldownUntil = Date.now() + this.backoff * 60000;
         this.problem = stamp + "请求过于频繁，已延长检查间隔";
         this.deferred = true;
-        if (!document.hidden)
+        if (!this.hostDocument.hidden)
           new Notice(
             "百度网盘请求过于频繁，" + this.backoff + " 分钟后在前台重新检查。",
           );
@@ -510,7 +529,7 @@ export default class PenvorynPlugin extends Plugin {
       this.problem =
         reason + "本机暂停状态保存失败，请检查存储空间并关闭自动同步。";
     }
-    if (!document.hidden) new Notice(this.problem || reason);
+    if (!this.hostDocument.hidden) new Notice(this.problem || reason);
   }
   onload() {
     this.off = false;
@@ -552,16 +571,17 @@ export default class PenvorynPlugin extends Plugin {
       const initial = ws.getActiveFile?.();
       if (initial) this.preview.afterOpen(this.app, initial.path);
       const maintain = async () => {
-        if (this.off || this.running || this.active || document.hidden) return;
+        if (this.off || this.running || this.active || this.hostDocument.hidden)
+          return;
         this.running = true;
         try {
           if (uploadBinding(this.app)) return;
           await checkExclusive(this.app.vault);
           await cleanup(this.app.vault, policy(this.app), () =>
-            ensure(!this.off && !document.hidden),
+            ensure(!this.off && !this.hostDocument.hidden),
           );
         } catch (error) {
-          if (!this.off && !document.hidden)
+          if (!this.off && !this.hostDocument.hidden)
             this.warnOnce(
               error instanceof Failure
                 ? error.message
@@ -591,9 +611,9 @@ export default class PenvorynPlugin extends Plugin {
       this.registerEvent(this.app.vault.on("modify", dirty));
       this.registerEvent(this.app.vault.on("delete", dirty));
       this.registerEvent(this.app.vault.on("rename", dirty));
-      this.registerDomEvent(document, "visibilitychange", () => {
+      this.registerDomEvent(this.hostDocument, "visibilitychange", () => {
         this.fingerprints.invalidate();
-        if (!document.hidden) {
+        if (!this.hostDocument.hidden) {
           this.warm();
           this.active?.refreshNetwork();
           this.schedule(1500);

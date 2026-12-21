@@ -1,7 +1,22 @@
-import { ensure } from "../core";
+import { ensure, hasControl } from "../core";
 const reserved = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 function key(path: string) {
   return path.normalize("NFC").toLowerCase().normalize("NFC");
+}
+
+function configKey(dir: string) {
+  const config = key(dir.replace(/\\/g, "/").replace(/\/+$/, ""));
+  if (!config.split("/").every(portablePart))
+    throw Error("invalid config directory");
+  return config;
+}
+
+// A preview is valid only for the configuration scope it was made in.
+export function pinConfig(vault: { configDir: string }): () => void {
+  const configDir = vault.configDir;
+  configKey(configDir);
+  return () =>
+    ensure(vault.configDir === configDir, "配置目录已变化，请重新检查。");
 }
 
 export function portablePart(p: string) {
@@ -11,8 +26,24 @@ export function portablePart(p: string) {
     !/[. ]$/.test(p) &&
     p.trim() === p &&
     p.length <= 255 &&
-    !/[\\:*?"<>|\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(p)
+    !hasControl(p) &&
+    !/[\\:*?"<>|\u007f\u202a-\u202e\u2066-\u2069]/.test(p)
   );
+}
+
+function excludedPath(path: string, parts: string[]) {
+  return (
+    parts.some((p) => p.startsWith(".")) ||
+    /^bvs-(?:export|restore|conflict|history)-/i.test(path)
+  );
+}
+
+// Remote object names have no local config directory. The local inventory
+// additionally applies the actual vault's config path and collision checks.
+export function isSyncPath(path: string) {
+  if (typeof path !== "string" || path.length > 1024) return false;
+  const parts = path.split("/");
+  return !excludedPath(path, parts) && parts.every(portablePart);
 }
 
 // Compare path segments using inventory's collision key; never rewrite file names.
@@ -56,9 +87,7 @@ export function inventory<
 >(vault: { configDir: string; getFiles(): T[] }) {
   const accepted: T[] = [];
   const summary = { bytes: 0, excluded: 0, review: 0 };
-  const config = key(vault.configDir.replace(/\\/g, "/").replace(/\/+$/, ""));
-  if (config.split("/").some((p) => !p || p === "." || p === ".."))
-    throw Error("invalid config directory");
+  const config = configKey(vault.configDir);
   const seen = new Map<string, string>();
   const ambiguous = new Set<string>();
   const entries: { file: T; size: number; parts: string[] }[] = [];
@@ -68,7 +97,11 @@ export function inventory<
     if (
       parts.some(
         (p) =>
-          !p || p === "." || p === ".." || /[\\:*?"<>|\u0000-\u001f]/.test(p),
+          !p ||
+          p === "." ||
+          p === ".." ||
+          hasControl(p) ||
+          /[\\:*?"<>|]/.test(p),
       )
     ) {
       summary.review++;
@@ -76,8 +109,7 @@ export function inventory<
     }
     const folded = key(path);
     if (
-      parts.some((p) => p.startsWith(".")) ||
-      /^bvs-(?:export|restore|conflict|history)-/i.test(path) ||
+      excludedPath(path, parts) ||
       folded === config ||
       folded.startsWith(config + "/")
     ) {

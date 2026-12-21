@@ -31,7 +31,18 @@ export const validId = (id: unknown): id is string =>
 export async function digest(data: ArrayBuffer) {
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", data)));
 }
-export function json(data: ArrayBuffer) {
+export function isList(value: unknown): value is unknown[] {
+  return Array.isArray(value);
+}
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !isList(value);
+}
+export function hasControl(text: string) {
+  for (let i = 0; i < text.length; i++)
+    if (text.charCodeAt(i) < 32) return true;
+  return false;
+}
+export function json(data: ArrayBuffer): unknown {
   try {
     return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data));
   } catch {

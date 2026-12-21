@@ -11,12 +11,16 @@ const read = async (file) =>
   ).toString("utf8");
 const checks = [
   ["旧展示名", /青竹网盘|青竹已暂停|青竹私测项目/],
+  ["旧短码引导", /记下授权码，打开百度页面输入/],
+  ["旧文字复制按钮", /text:\s*["']复制授权码["']/],
   ["旧存档写开关", /\buploadOnly\b|\.archive\(\s*id,\s*write,\s*write/],
   [
     "旧容量上限",
     /ARCHIVE_(BYTE|OBJECT)_LIMIT|超过电脑存档 12 GiB|已达到 10 份电脑存档上限/,
   ],
   ["非独占还原", /\.adapter\.writeBinary\(\s*path,\s*data\s*\)/],
+  ["绕过宿主删除偏好", /\.trash\s*\(/],
+  ["旧跨窗存储引用", /\bglobalThis\.indexedDB\b/],
   ["无基线暂存", /["']\/BVS-History-["']\s*\+/],
   ["旧探针", /旧探针数据|\blarge\s*=\s*initial\.accepted\.filter/],
   ["旧 ZIP 操作", /另存为 ZIP|本地 ZIP 导出|恢复旧备份|旧版 ZIP|备份到网盘/],
@@ -24,6 +28,7 @@ const checks = [
 const failures = [];
 for (const file of [
   "README.md",
+  "README.zh-CN.md",
   "manifest.json",
   "package.json",
   "package-lock.json",

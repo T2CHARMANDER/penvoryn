@@ -1,61 +1,78 @@
 # Penvoryn Personal Sync for Baidu Netdisk
 
-用你自己的百度网盘应用，在电脑和手机之间同步 Obsidian 笔记；也可以只从电脑上传存档，需要时手动恢复。
+English · [简体中文](README.zh-CN.md)
 
-**使用前请注意：** 当前版本尚未上架，仅限在独立副本中使用。请保留离线备份。插件不会对上传的内容、路径或库名做端到端加密。不要与 Obsidian Sync、Baidu Vault Sync 或其他同步软件同时管理同一个库。本项目与百度和 Obsidian 均无官方隶属关系。
+Sync Obsidian notes between your computer and Android phone through your own Baidu Netdisk application. For a vault you only want to keep on Netdisk, choose desktop archiving instead. Penvoryn is independent of Baidu and Obsidian.
 
-## 1. 找到插件
+**Use a separate test copy of your vault and keep an offline backup.** Penvoryn does not provide end-to-end encryption for file contents, paths or vault names. Do not use Obsidian Sync, Baidu Vault Sync or another sync tool on the same vault at the same time.
 
-- 需要 Obsidian 1.11.4 或更新版本。电脑与安卓使用同一个插件。打开「设置 → 第三方插件」，确认启用的是 **Penvoryn Personal Sync for Baidu Netdisk**。社区里的 Baidu Vault Sync 是另一个插件。
-- **从 0.8.38 或更早的私测版切换**：从 0.8.39 起插件 ID 改为 `penvoryn`，不能直接原地更新旧 ID。先等任务结束，在当前库的第三方插件中**停用旧版**，不要卸载、断开授权或清除应用数据。再单独安装新版，重启 Obsidian，只启用新版。不要把新文件覆盖到旧目录。
-- 手动安装时，把发布文件 `main.js`、`manifest.json` 和 `styles.css` 直接放入**目标库**的 `.obsidian/plugins/penvoryn/`。不要多套一层文件夹，也不要复制他人的设置。安卓文件管理器需显示隐藏文件。重新加载 Obsidian 后启用插件。
-- 新版沿用同一设备、同一本地库保存的配置，原先开启的自动同步可能随即恢复。请核对模式、账号与远程库；若绑定意外消失，先停用新版，不要新建远程库。需要退回时，先停用新版并重启，再启用原版。**不要同时启用两版。**
-- 进入「设置 → Penvoryn Personal Sync for Baidu Netdisk → 打开同步中心 → 开始连接」。展开「这三项在哪里找？」即可边看边填。已连接的库不用重复授权。
+## Installation
 
-## 2. 三个必填项去哪里找
+Desktop and Android use the same release. You need Obsidian 1.11.4 or later.
 
-使用自己的百度网盘应用。电脑和手机填写同一组应用信息，分别完成授权。
+- In **Settings → Community plugins**, look for **Penvoryn Personal Sync for Baidu Netdisk** if listed. Baidu Vault Sync is a different plugin.
+- To install manually, download `main.js`, `manifest.json` and `styles.css` from the same GitHub release. Place them directly in **this vault's** `.obsidian/plugins/penvoryn/` folder. Use your actual configuration folder if you changed it. On Android, show hidden files in your file manager. Do not nest another folder or copy anyone else's settings. Reload Obsidian and enable Penvoryn.
 
-**有应用**：登录[百度网盘开放平台 · 我的应用](https://pan.baidu.com/union/console/applist)，打开原来使用的应用，查找应用详情或基本信息。忘记信息时先找回同一应用，不要直接新建替代。若无法跳转，请从[开放平台首页](https://yun.baidu.com/union/home)进入控制台。
+### Switching from a private build (0.8.38 or earlier)
 
-**没有应用**：按官方要求[完成认证](https://pan.baidu.com/union/doc/ll0g1s7jb)并[创建应用](https://pan.baidu.com/union/doc/fl0hhnulu)。如果需要选择应用类别，选「软件」。按实际用途命名，确认应用可使用网盘接口和[设备授权](https://pan.baidu.com/union/doc/ol0rsap9s)。通过后回到应用详情。
+The plugin ID changed to `penvoryn` in 0.8.39. Wait for active tasks to finish, **disable the old plugin first** and install the new one separately. Do not disconnect, uninstall, clear data or overwrite the old plugin directory. Restart Obsidian and enable only the new version.
 
-| 插件表单 | 从同一个百度应用取值 | 常见误填 |
+On the same device and vault, previous settings can carry over and automatic sync may resume. Check the mode, account and remote vault. If the expected binding is missing, disable the new version and investigate before creating a remote vault. To roll back, disable the new version, restart Obsidian and enable the old version. Never enable both at once.
+
+## Usage
+
+The interface is in Chinese. In **Settings → Penvoryn Personal Sync for Baidu Netdisk**, select **打开同步中心** (Open sync center) → **开始连接** (Connect). Expand **这三项在哪里找？** for field help. If already connected, skip to the mode you need.
+
+### Get the three connection values
+
+If you already have an application, sign in to [My applications](https://pan.baidu.com/union/console/applist) and open its details. Recover the original application rather than creating a replacement. If the direct link fails, go through the [developer portal](https://yun.baidu.com/union/home).
+
+For a new application, follow Baidu's [verification](https://pan.baidu.com/union/doc/ll0g1s7jb) and [application creation](https://pan.baidu.com/union/doc/fl0hhnulu) instructions. Choose **软件** (Software) if asked for the category. Make sure the app has Netdisk API and [device authorization](https://pan.baidu.com/union/doc/ol0rsap9s) access.
+
+| Field | Use this value from the same application | Do not use |
 | --- | --- | --- |
-| App Key | 复制 `AppKey`（API Key，OAuth 的 `client_id`） | 不是数字 AppID，也不是应用名称 |
-| App Secret | 复制 `SecretKey`（App Secret，OAuth 的 `client_secret`） | 不是百度登录密码、授权码或访问令牌 |
-| 应用根目录 | 用 `/apps/` 加百度实际分配的单级应用目录名。若控制台只显示产品名称，先核对该应用对应的目录 | 不是你电脑或手机的路径、网盘分享链接或笔记库名称 |
+| App Key | `AppKey` (API Key, OAuth `client_id`) | Numeric AppID or app name |
+| App Secret | `SecretKey` (OAuth `client_secret`) | Account password, short code or token |
+| 应用根目录 (Application root) | `/apps/` followed by the single directory name assigned by Baidu | Local path, share link or vault name |
 
-例如：只有当应用目录名确实为 `DemoNotes` 时，才填 `/apps/DemoNotes`。大小写照抄，使用正斜杠，末尾不加斜杠，不再拼接仓库名。如果平台显示的已经是完整路径，不要再加一次 `/apps/`。拿不准时核对应用信息或向平台确认，不要随意在网盘创建同名文件夹来代替授权目录。
+Use `/apps/DemoNotes` only if Baidu actually assigned `DemoNotes`. Match the case, use forward slashes, and do not repeat the prefix, append a vault name or add a trailing slash. If the console only shows a product name, confirm the assigned directory with Baidu. Creating a folder with that name does not grant access.
 
-## 3. 设备授权
+### Authorize each device
 
-1. 核对三项后，点击「设备码授权」下方的按钮获取授权码。插件会请求百度的 `basic,netdisk` 权限。
-2. 记住显示的临时短码，点「打开百度授权页」。确认是百度 HTTPS 官方页面，登录自己的百度账号，在页面输入**短码**并确认授权。
-3. 在有效期内返回原窗口，点「检查授权」。若短码过期，重新获取。插件不要求你填写回调地址、Access Token 或 Refresh Token。
-4. 显示「已连接」后核对账号。此时还没有验证应用目录的读写权限，也不会自动上传笔记。另一台设备使用同一应用、目录和百度账号，单独完成授权。
+1. Select **确认测试库并获取授权码** to request a short code with the `basic,netdisk` scope.
+2. Tap the overlapping squares to copy the code to the system clipboard. A brief check mark confirms success. You can also select or enter it manually. Open **打开百度授权页**, check that it is an official Baidu HTTPS page, sign in and confirm the code there.
+3. Return to **检查授权** (Check authorization) before the code expires. Request another code if needed. No callback URL or manually entered access or refresh token is required.
+4. Check the account shown as **已连接** (Connected). This step alone does not verify directory permissions or upload notes. Authorize other devices separately using the same app, root and Baidu account.
 
-## 4. 为每个库选一种用途
+### Sync notes between desktop and Android
 
-### 我想在手机记录，在电脑继续编辑
+1. On desktop choose **选择同步模式 → 创建远程库**. Keep the local vault name or edit it, then choose **确认创建**. Review **查看同步差异** (Review changes) and choose **确认同步** only if the file list is correct.
+2. In the target vault on Android choose **加入远程库**, select that same remote vault, then **核对远程库 → 确认加入**. Review both upload and download lists before confirming sync. **Do not create a second vault with the same name.** Android offers sync only.
+3. Set direction and attachments in **同步设置**. The default is Markdown only. The sync limit is 4 MiB per file. **排除路径** is optional: enter one vault-relative path per line, such as `Drafts/Temp`, without wildcards. Configuration and plugin files are excluded automatically.
+4. To sync automatically, enable **启用前台自动同步** on each device and choose **保存规则**. Confirm the rules or the first sync when prompted, including after changing the scope. Close the sync center and keep Obsidian in the foreground. With **受控上传** enabled, new files require manual confirmation. Conflicts always need a decision.
+5. Android's **移动数据同步** applies to manual and automatic sync. **不限制** allows all selected files, **仅同步笔记** allows Markdown and required indexes but defers attachments, and **仅 Wi-Fi** pauses sync off Wi-Fi. Unknown networks count as non-Wi-Fi. Use Wi-Fi to confirm an initial scope that includes attachments.
+6. Deletions are deferred by default. When you explicitly accept a deletion on this device, Penvoryn saves local history first and follows Obsidian's deletion preference. Permanent deletion may leave no trash copy. After cancellation or failure, review changes again.
 
-1. 在第一台电脑上选「选择同步模式 → 创建远程库」。名称默认用本地库名，也可以自己改。点「确认创建」，再点「查看同步差异」。确认上传范围符合预期后点「确认同步」。
-2. 在手机上打开要同步的本地库，点「加入远程库」，选择电脑创建的那个库，再点「核对远程库 → 确认加入」。查看同步差异，确认上传和下载的文件符合预期后再同步。**不要再创建同名远程库。** 手机只显示同步选项。
-3. 「同步设置」里按需改方向和附件开关。默认只同步 Markdown，单个文件最多 4 MiB。「排除路径」可留空；需要时每行填一个库内相对路径，例如 `草稿/临时`，不支持通配符。配置目录和插件自身会自动排除。
-4. 要自动同步，两端分别开启「启用前台自动同步」并点「保存规则」。首次或修改范围后按提示确认规则或同步，关闭同步中心，保持 Obsidian 在前台。开了「受控上传」时新文件需手动确认；冲突和删除也要人工处理。
-5. 安卓的「移动数据同步」有「不限制」「仅同步笔记」「仅 Wi-Fi」。无法判断网络时按非 Wi-Fi 处理。非 Wi-Fi 下仅笔记模式暂缓所有附件，首次确认含附件的范围请先连 Wi-Fi。
+### Archive a desktop vault without syncing it to a phone
 
-### 我只想把电脑上的知识库保存到网盘
+1. In an unbound desktop vault, choose **选择上传模式**, check the name and select **确认启用上传**. This does not upload anything yet. It is separate from the upload-only direction within sync.
+2. Pause editing. Choose **立即上传 → 核对云端**. Review the file list and any paths no longer included. If prompted, check for unintended deletions before choosing **已核对变动**. Select **确认上传** to save. Repeat to update the archive. Older versions never overwrite the working vault automatically.
+3. The archive includes verifiable regular files, attachments and empty folders. It omits hidden entries, configuration, plugins and history folders. It is not a disk image. Files over 100 MiB require desktop streaming support. Netdisk free space, manifest and memory limits still apply. Do not edit stored objects in Netdisk.
+4. Up to 10 recovery points are kept, including the current one. Unchanged content does not add a point. Only after verifying a new point can the oldest point and its exclusive data be removed. If prompted, **核验并继续清理** finishes the previous operation only. Upload your current changes separately afterwards.
+5. On the original computer choose **查看云端存档**. On another authorized computer choose **找回存档 → 查看恢复点**. Select the version and **查看摘要**. Choose **确认还原到新目录** for the whole archive, including empty folders. For selected files use **选择部分恢复**, enter a filter and use **筛选 → 选中此项**. For an entire folder enter its vault-relative path ending in a slash, such as `Notes/`, and choose **筛选 → 选中整个文件夹**. Review **预览选中内容 → 确认恢复所选**. Partial recovery restores files only.
+6. Show hidden files in your file manager to check the new `.qingzhu-recovered-v1-…` folder inside your vault. Existing targets are not overwritten. Each vault can hold up to 10 recovery folders. If interrupted, inspect the partial result before taking further action.
 
-1. 未绑定的电脑库选「选择上传模式」，核对名称，点「确认启用上传」。此时还未上传。这和同步规则里的「仅上传」不是同一功能。
-2. 暂停编辑，点「立即上传 → 核对云端」，检查文件范围和移除项，再点「确认上传」。以后需要保存新状态时重复此步。不会自动用旧稿覆盖电脑。
-3. 只保存可核验的普通文件、附件和空目录，不含隐藏项、配置、插件和历史目录。它不是整个磁盘的镜像。独立上传按块存储，超过 100 MiB 需要桌面文件流支持，还受网盘余量、清单和内存限制。不要在网盘手工修改内部对象。
-4. 保留最近 10 个恢复点（含当前），没有变化不新增。新点核验成功后才淘汰最旧点及其专属数据。若提示「核验并继续清理」，处理完成后再上传本次改动。
-5. 原电脑点「查看云端存档」；其他已授权电脑点「找回存档 → 查看恢复点 → 查看摘要」。可「选择部分恢复」或整份「确认还原到新目录」。恢复文件位于库内新的隐藏目录 `.qingzhu-recovered-v1-…`，请在文件管理器显示隐藏项并核对。已存在的目标不会被覆盖；同库最多保留 10 个恢复目录。中断时先检查部分结果，不要直接删除。
+### Switch modes on desktop
 
-## 5. 常见问题与隐私
+Review pending changes and wait for tasks to finish. Switching does not convert an archive to a sync vault or delete local files or remote data.
 
-- **连接成功但找不到库**：确认两端使用同一百度账号、应用和目录，首设备已经创建了同步库。独立上传的存档不在手机的同步库列表中。
-- **目录或权限不正确**：检查应用权限、目录前缀和大小写，确认有网盘权限。若要断开重连，请先核对未同步的改动和原绑定。断开会清除本机连接和用途绑定，不等于删除网盘文件。旧存档请用「找回存档」。
-- **看不到自动同步**：先确认规则、关闭同步中心、保持前台，并检查网络限制和待确认项。版本历史从文件菜单查看；恢复某一文件版本可能替换当前文件，与独立存档恢复不同。
-- **哪些信息会离开设备**：授权、账号校验和网盘操作会访问百度服务。插件将应用凭证、授权令牌和账号标识写入 Obsidian 凭证存储；本机另存绑定、规则、历史和中断进度。同步和上传按所选用途传输库名、文件内容、路径和版本信息到百度。桌面上传、恢复需要本地文件系统访问。不要在笔记、截图、问题报告、源码或安装包中包含密钥、授权码、令牌或带参数的下载链接。
+- **Sync to archive:** choose **管理连接 → 解除绑定 → 确认解绑**, then **选择上传模式**. Unbinding turns off automatic sync.
+- **Archive to sync:** choose **切换模式 → 确认停用上传**, then **选择同步模式**. This clears the local mode and verification record. The old archive is still accessible through **找回存档**.
+
+## Troubleshooting and privacy
+
+- **No remote vault listed:** check the account, app and root on both devices. Create the sync vault once on the first device. Desktop archives do not appear in the phone's sync list.
+- **Permission or folder error:** check app access, prefix and capitalization. Review unsynced changes and the binding before disconnecting. Disconnecting removes the local connection and binding, not Netdisk files.
+- **Automatic sync is idle:** check rule confirmation, network limits and pending decisions, close the sync center and keep Obsidian in the foreground. File history is available in the file menu. Unlike archive recovery, restoring a file version can replace the current file.
+- **File access:** Penvoryn lists vault paths to determine what to transfer. Listing does not upload everything. Desktop archiving uses direct filesystem access to stream files over 100 MiB and to create and verify new recovery files inside the vault without overwriting. Android sync does not use these desktop APIs.
+- **Data and services:** Authorization, account checks and transfers contact Baidu. The selected content, paths, vault names and version metadata are sent to Baidu. App credentials, tokens and account identifiers use Obsidian's secret storage. Bindings, rules, local history and interrupted transfer records stay on the device. Never include keys, codes, tokens or signed download URLs in notes, screenshots, reports, source code or installation packages.

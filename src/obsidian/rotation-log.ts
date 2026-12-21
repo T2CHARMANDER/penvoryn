@@ -23,7 +23,7 @@ function checked(value: unknown): Journal {
 
 function open(guard: () => void) {
   return new Promise<IDBDatabase>((resolve, reject) => {
-    const request = globalThis.indexedDB.open("qingzhu-rolling-v1", 1);
+    const request = window.indexedDB.open("qingzhu-rolling-v1", 1);
     let stopped = false;
     request.onerror = request.onblocked = () => {
       stopped = true;
@@ -36,7 +36,7 @@ function open(guard: () => void) {
         request.result.createObjectStore(storeName);
       } catch (error) {
         stopped = true;
-        reject(error);
+        reject(error instanceof Error ? error : new Failure(unavailable));
         request.transaction?.abort();
       }
     };
@@ -78,7 +78,7 @@ function transaction(
         guard();
         action();
       } catch (error) {
-        reject(error);
+        reject(error instanceof Error ? error : new Failure(unavailable));
         tx.abort();
       }
     };

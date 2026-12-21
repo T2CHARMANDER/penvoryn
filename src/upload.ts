@@ -370,7 +370,7 @@ export async function publish(
           }
           const bytes = utf8(
             JSON.stringify({ ...plain, emptyDirs: empty, upload }),
-          ).buffer as ArrayBuffer;
+          ).buffer;
           ensure(bytes.byteLength <= MAX, "目录和文件清单过大，未发布新版本。");
           current = await digest(bytes);
           return store.put("root", current, bytes, ids);

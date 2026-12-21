@@ -1,4 +1,12 @@
-import { App, Modal, Platform, Setting, requestUrl } from "obsidian";
+import {
+  App,
+  Modal,
+  Platform,
+  Setting,
+  requestUrl,
+  setIcon,
+  setTooltip,
+} from "obsidian";
 import { brand, checkExclusive, instanceKey } from "../identity";
 import {
   networkLabels,
@@ -8,7 +16,7 @@ import {
 } from "../mobile-network";
 import { grace, usage, full } from "../residue";
 import { keepImageTab } from "../obsidian/image-preview";
-import { exclusions } from "../obsidian/vault-preview";
+import { exclusions, pinConfig } from "../obsidian/vault-preview";
 import {
   archivePreview,
   restoreDesktop,
@@ -31,7 +39,7 @@ import {
   uploadId,
   ARCHIVE_ROOT_LIMIT,
 } from "../baidu/drive";
-import { digest, ensure, Failure, MAX, uuid } from "../core";
+import { digest, ensure, Failure, MAX, uuid, validId } from "../core";
 import {
   cleanup,
   collectLegacy,
@@ -83,6 +91,7 @@ const snapshot = (state?: Binding) =>
   state && JSON.stringify({ ...state, cache: state.cache.map(([id]) => id) });
 export class Center extends Modal {
   private stopped = false;
+  private cancelCopyFeedback?: () => void;
   private readonly pendingReads = new Set<() => void>();
   // requestUrl has no abort signal. Stop waiting, not the native transport.
   private async waitForRead<T>(request: Promise<T>) {
@@ -143,9 +152,11 @@ export class Center extends Modal {
   private checkOnClose = false;
   private account?: Account;
   private instance?: string;
+  private checkScope?: () => void;
   private guard = () => ensure(!this.stopped, "任务已停止。");
   private report = (text: string) => {
     this.guard();
+    this.checkScope?.();
     if (text && this.pending) this.pending.setText(text);
   };
   constructor(
@@ -179,7 +190,9 @@ export class Center extends Modal {
     // Even opening the home page can allocate an instance or read a secret.
     // Recheck on each action as well: the enabled list can change meanwhile.
     try {
+      this.checkScope = pinConfig(this.app.vault);
       await checkExclusive(this.app.vault);
+      this.checkScope();
     } catch (error) {
       if (this.stopped) return;
       this.page(brand);
@@ -194,7 +207,7 @@ export class Center extends Modal {
     if (this.stopped) return;
     try {
       if (this.app.secretStorage) {
-        let instance = this.app.loadLocalStorage(instanceKey);
+        let instance: unknown = this.app.loadLocalStorage(instanceKey);
         if (instance === null) {
           if (hasBinding(this.app)) {
             this.page(brand);
@@ -210,6 +223,7 @@ export class Center extends Modal {
           this.app.saveLocalStorage(instanceKey, instance);
           ensure(this.app.loadLocalStorage(instanceKey) === instance);
         }
+        ensure(validId(instance));
         this.account = this.accountFor(instance, this.guard);
         this.instance = instance;
       }
@@ -222,6 +236,7 @@ export class Center extends Modal {
   onClose() {
     if (this.stopped) return;
     this.stopped = true;
+    this.cancelCopyFeedback?.();
     this.networkHint = undefined;
     this.mobileHint = undefined;
     for (const stop of this.pendingReads) stop();
@@ -249,8 +264,10 @@ export class Center extends Modal {
     status.createEl("button", { text: "停止并关闭" }).onclick = () =>
       this.close();
     try {
+      this.checkScope?.();
       await checkExclusive(this.app.vault);
       this.guard();
+      this.checkScope?.();
       await fn();
     } catch (e) {
       if (!this.stopped) {
@@ -275,6 +292,7 @@ export class Center extends Modal {
   }
   private page(title: string) {
     this.guard();
+    this.cancelCopyFeedback?.();
     this.networkHint = undefined;
     this.mobileHint = undefined;
     this.setTitle(title);
@@ -319,7 +337,7 @@ export class Center extends Modal {
       text: v.getName() + (Platform?.isDesktopApp ? "" : " · 文件级增量同步"),
       cls: "bvs-label",
     });
-    let session;
+    let session: ReturnType<Account["load"]>;
     let blocked = false;
     try {
       session = this.account?.load();
@@ -612,12 +630,14 @@ export class Center extends Modal {
     data: ArrayBuffer,
     verify: () => Promise<void>,
   ) {
+    this.checkScope?.();
     const v = this.app.vault;
     const file = v.getFileByPath(path);
     const current =
       file && file.stat.size <= MAX ? await v.readBinary(file) : null;
     const expected = current ? await digest(current) : undefined;
     const targetHash = await digest(data);
+    this.checkScope?.();
     const identical = expected === targetHash;
     this.page("版本对照");
     this.note(path + " · " + label + " · 正文 " + formatBytes(data.byteLength));
@@ -653,6 +673,7 @@ export class Center extends Modal {
           this.row("只恢复这一份文件", "", "确认恢复", async () => {
             await verify();
             this.guard();
+            this.checkScope?.();
             ensure(
               (v.getFileByPath(path) ?? null) === (file ?? null),
               "原文件已移动或被替换，请重新查看。",
@@ -1097,14 +1118,16 @@ export class Center extends Modal {
   }
   private syncNetwork(s: Binding) {
     const network = networkSession(s.network);
+    const checkConfig = pinConfig(this.app.vault);
     const guard = () => {
       this.guard();
+      checkConfig();
       network.check();
     };
     const connect = async () => {
       guard();
       const drive = await this.connect(
-        this.accountFor(this.instance!, this.guard, network.check),
+        this.accountFor(this.instance!, this.guard, guard),
         s.device,
       );
       guard();
@@ -1405,14 +1428,20 @@ export class Center extends Modal {
         incomplete: () => store.incomplete?.() ?? false,
         available: async () => {
           guard();
-          ensure(store.available, "无法读取百度网盘剩余空间。");
+          ensure(
+            typeof store.available === "function",
+            "无法读取百度网盘剩余空间。",
+          );
           const bytes = await store.available();
           guard();
           return bytes;
         },
         retire: async (kind, key, roots) => {
           guard();
-          ensure(write && store.retire, "非独立上传库，禁止清理。");
+          ensure(
+            write && typeof store.retire === "function",
+            "非独立上传库，禁止清理。",
+          );
           await store.retire(kind, key, roots);
           guard();
         },
@@ -2260,7 +2289,7 @@ export class Center extends Modal {
                     new Date(h.time).toLocaleString() +
                     " " +
                     h.id.slice(0, 6)
-                : "确认本地移入回收站",
+                : "确认按本机删除偏好处理（保留历史）",
             );
         d.onChange((v) => {
           if (v) choices.set(r.path, v);
@@ -2303,10 +2332,24 @@ export class Center extends Modal {
               ? row.heads[0]?.hash
               : row.heads.find((h) => h.id === choices.get(path))?.hash;
           });
-          await applyBatches(p, report, choices, limits, (next) => {
-            network.guard();
-            saveBinding(this.app, next);
-          });
+          await applyBatches(
+            p,
+            report,
+            choices,
+            limits,
+            (next) => {
+              network.guard();
+              saveBinding(this.app, next);
+            },
+            (file) => {
+              network.guard();
+              ensure(
+                typeof this.app.fileManager?.trashFile === "function",
+                "无法使用本机回收设置，未删除文件。",
+              );
+              return this.app.fileManager.trashFile(file);
+            },
+          );
           await reopen?.(() => this.stopped);
           if (!s.ready && s.auto) this.checkOnClose = true;
           this.home();
@@ -2406,8 +2449,61 @@ export class Center extends Modal {
   }
   private authorize(config: Config, p: Awaited<ReturnType<Account["begin"]>>) {
     this.page("在百度完成授权");
-    this.note("记下授权码，打开百度页面输入。授权后回到这个窗口。");
-    this.contentEl.createEl("code", { text: p.user, cls: "bvs-code" });
+    this.note("点击短码旁的图标复制，粘贴到百度授权页。授权后回到这里检查。");
+    const row = this.contentEl.createDiv({ cls: "bvs-code-row" });
+    row.createEl("code", { text: p.user, cls: "bvs-code" });
+    const copy = row.createEl("button", {
+      type: "button",
+      cls: "clickable-icon bvs-copy-code",
+      attr: { "aria-label": "复制授权码" },
+    });
+    setIcon(copy, "copy");
+    setTooltip(copy, "复制授权码");
+    const status = row.createDiv({ cls: "bvs-note bvs-copy-status" });
+    status.setAttribute("role", "status");
+    const page = this.result;
+    const current = () => !this.stopped && this.result === page;
+    copy.onclick = async () => {
+      if (!current() || this.busy || copy.disabled) return;
+      this.cancelCopyFeedback?.();
+      try {
+        this.checkScope?.();
+        this.checkNewLogin();
+      } catch {
+        status.setText("连接已变化，请重新打开同步中心。");
+        return;
+      }
+      if (Date.now() >= p.until) {
+        status.setText("授权码已过期，请重新获取。");
+        return;
+      }
+      copy.disabled = true;
+      status.setText("");
+      try {
+        // Keep the write inside the click gesture, before any asynchronous work.
+        await copy.win.navigator.clipboard.writeText(p.user);
+        if (!current()) return;
+        setIcon(copy, "check");
+        status.setAttribute("data-copied", "true");
+        status.setText("已复制授权码。");
+        const reset = () => {
+          this.cancelCopyFeedback = undefined;
+          if (!current()) return;
+          setIcon(copy, "copy");
+          status.setText("");
+          status.setAttribute("data-copied", "false");
+        };
+        const timer = copy.win.setTimeout(reset, 1600);
+        this.cancelCopyFeedback = () => {
+          copy.win.clearTimeout(timer);
+          reset();
+        };
+      } catch {
+        if (current()) status.setText("复制失败，请手动选取授权码。");
+      } finally {
+        if (current()) copy.disabled = false;
+      }
+    };
     const link = this.contentEl.createEl("a", {
       text: "打开百度授权页 ↗",
       href: p.url,

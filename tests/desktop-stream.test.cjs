@@ -286,6 +286,34 @@ async function smallArchive(t, files = { "笔记/页.md": Buffer.from("saved") }
     store,
   };
 }
+test("desktop small: changing the config folder invalidates reads and exclusive recovery", async (t) => {
+  const { v, api, resolve, index, dir, restore } = await smallArchive(t);
+  const source = "图集/页.md";
+  fs.writeFileSync(resolve(source), "test", { flag: "wx" });
+  index(source);
+  const [item] = api.archivePreview(v, true).source();
+  let reads = 0;
+  const read = v.readBinary;
+  v.readBinary = async (f) => {
+    reads++;
+    const data = await read(f);
+    v.configDir = "图集";
+    return data;
+  };
+  await assert.rejects(item.read(), /预检/);
+  await assert.rejects(item.read(), /预检/);
+  assert.equal(reads, 1);
+  const exists = v.adapter.exists;
+  v.adapter.exists = async (p) => {
+    const present = await exists(p);
+    if (p === dir) v.configDir = dir;
+    return present;
+  };
+  await assert.rejects(restore(), /配置目录|路径不安全/);
+  assert.equal(fs.existsSync(resolve(dir)), false);
+  assert.equal(fs.readFileSync(resolve(source), "utf8"), "test");
+});
+
 test("desktop small: a file claimed after exists() stays intact", async (t) => {
   const { v, io, dir, resolve, restore } = await smallArchive(t);
   const p = dir + "/笔记/页.md",

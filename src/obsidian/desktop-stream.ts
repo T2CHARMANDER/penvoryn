@@ -77,6 +77,7 @@ async function transfer(
 
 export function desktopStream(vault: Vault, desktop: boolean) {
   if (desktop !== true || typeof window === "undefined") return;
+  const configDir = vault.configDir;
   const adapter = vault.adapter as Vault["adapter"] & {
     getBasePath?(): string;
   };
@@ -109,6 +110,7 @@ export function desktopStream(vault: Vault, desktop: boolean) {
   function bound() {
     ensure(
       vault.adapter === adapter &&
+        vault.configDir === configDir &&
         path.resolve(adapter.getBasePath!()) === base,
       unsafe,
     );
@@ -205,6 +207,7 @@ export function desktopStream(vault: Vault, desktop: boolean) {
   async function mkdir(name: string, report: Report) {
     const full = await locate(name, true);
     report("");
+    bound();
     await fs.mkdir(full);
     await inspect(full, true);
   }
@@ -218,6 +221,7 @@ export function desktopStream(vault: Vault, desktop: boolean) {
     ensure(size >= 0 && Number.isSafeInteger(size), incomplete);
     const full = await locate(name, true);
     report("");
+    bound();
     const handle = await fs.open(full, "wx+");
     try {
       await check(handle, name, true, 0);

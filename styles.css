@@ -45,10 +45,50 @@
   width: 100%;
   margin-top: 0.35em;
 }
+.bvs-center .bvs-code-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--size-4-2);
+  margin-block: var(--size-4-3);
+}
+.bvs-center button.bvs-copy-code {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  color: var(--text-muted);
+  background: transparent;
+  box-shadow: none;
+  --icon-size: 17px;
+}
+.is-mobile .bvs-center button.bvs-copy-code {
+  width: 44px;
+  height: 44px;
+  --icon-size: 20px;
+}
+.bvs-center button.bvs-copy-code:hover,
+.bvs-center button.bvs-copy-code:focus-visible {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+.bvs-center button.bvs-copy-code:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 1px;
+}
+.bvs-center .bvs-copy-status:empty,
+.bvs-center .bvs-copy-status[data-copied="true"] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 .bvs-center .bvs-code {
-  display: block;
   font-size: 1.5em;
-  margin-block: 0.6em;
+  min-width: 0;
+  overflow-wrap: anywhere;
   user-select: text;
 }
 .bvs-center .bvs-list {

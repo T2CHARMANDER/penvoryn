@@ -70,7 +70,7 @@ export function keepImageTab(
     const leaf = ws.getMostRecentLeaf?.();
     if (
       !leaf ||
-      document.hidden ||
+      activeDocument.hidden ||
       leaf.view.getViewType() !== "image" ||
       !("file" in leaf.view)
     )
@@ -89,7 +89,7 @@ export function keepImageTab(
       try {
         const available = () =>
           !stopped() &&
-          !document.hidden &&
+          !activeDocument.hidden &&
           ws.getMostRecentLeaf() === leaf &&
           leaf.view.getViewType() === "empty";
         const file = app.vault.getFileByPath(path);
@@ -188,7 +188,7 @@ export class ImagePreview {
     const generation = ++this.generation;
     this.checking = undefined;
     try {
-      if (document.hidden) return;
+      if (activeDocument.hidden) return;
       const current = active(app);
       if (!current) return;
       const { file, img, path, mime } = current;
@@ -239,7 +239,7 @@ export class ImagePreview {
       const now = active(app);
       if (
         generation !== this.generation ||
-        document.hidden ||
+        activeDocument.hidden ||
         now?.img !== img ||
         now.path !== path ||
         now.file !== file ||

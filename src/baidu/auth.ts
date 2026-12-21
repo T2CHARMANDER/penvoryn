@@ -3,11 +3,13 @@ import type {
   RequestUrlResponse,
   SecretStorage,
 } from "obsidian";
-import { ensure, Failure, uuid, validId } from "../core";
+import { ensure, Failure, hasControl, isRecord, uuid, validId } from "../core";
 
 export type Request = (
   p: RequestUrlParam,
-) => Promise<Pick<RequestUrlResponse, "arrayBuffer" | "status" | "json">>;
+) => Promise<
+  Pick<RequestUrlResponse, "arrayBuffer" | "status"> & { json: unknown }
+>;
 type Params = Record<string, string>;
 export function trusted(link: unknown) {
   ensure(typeof link === "string", "百度没有返回链接。");
@@ -29,7 +31,9 @@ export function trusted(link: unknown) {
 }
 export function validateRoot(path: string) {
   ensure(
-    /^\/apps\/[^/\\\x00-\x1f\x7f?#%:]{1,100}$/.test(path) &&
+    typeof path === "string" &&
+      !hasControl(path) &&
+      /^\/apps\/[^/\\\x7f?#%:]{1,100}$/.test(path) &&
       path.slice(6).trim() === path.slice(6) &&
       !/^\.{1,2}$/.test(path.slice(6)) &&
       path === path.normalize("NFC"),
@@ -168,14 +172,15 @@ export class Http {
         (url.pathname === "/rest/2.0/xpan/multimedia" &&
           params.method === "filemetas"));
     const response = await this.raw(url, body, contentType, query);
-    let data;
+    let data: unknown;
     try {
       data = response.json;
     } catch {
       throw new Failure("百度响应异常，请检查网络后重试。");
     }
-    ensure(data && typeof data === "object", "百度响应异常。");
-    if (data.error) {
+    ensure(isRecord(data), "百度响应异常。");
+    if (data.error != null) {
+      ensure(nonempty(data.error), "百度响应异常。");
       const messages: Params = {
         authorization_pending: "请在百度页面完成授权后再检查。",
         slow_down: "检查过快，请稍后再试。",
@@ -189,7 +194,7 @@ export class Http {
           data.error,
         )
       )
-        throw new AuthorizationFailure(messages[data.error]!);
+        throw new AuthorizationFailure(messages[data.error]);
       throw new Failure(
         Object.hasOwnProperty.call(messages, data.error)
           ? messages[data.error]
@@ -197,8 +202,11 @@ export class Http {
       );
     }
     for (const code of [data.errno, data.error_code]) {
-      if (code != null && code !== 0) {
-        ensure(Number.isSafeInteger(code));
+      if (code !== undefined && code !== 0) {
+        ensure(
+          typeof code === "number" && Number.isSafeInteger(code),
+          "百度响应异常。",
+        );
         throw new ApiError(code);
       }
     }
@@ -220,19 +228,35 @@ const storageKey = "baidu-vault-sync-private-v1";
 const oauth = "https://openapi.baidu.com/oauth/2.0/";
 const nonempty = (x: unknown): x is string =>
   typeof x === "string" && x.trim().length > 0;
-function config(c: Config) {
+function config(c: unknown): asserts c is Config & Record<string, unknown> {
   ensure(
-    nonempty(c?.key) && nonempty(c.secret),
+    isRecord(c) && nonempty(c.key) && nonempty(c.secret),
     "请填写 App Key 和 App Secret。",
   );
+  ensure(typeof c.root === "string", "应用目录格式错误。");
   validateRoot(c.root);
 }
+function validateSession(s: unknown): asserts s is Session {
+  config(s);
+  ensure(
+    validId(s.id) &&
+      nonempty(s.owner) &&
+      nonempty(s.access) &&
+      nonempty(s.refresh) &&
+      typeof s.expires === "number" &&
+      Number.isFinite(s.expires),
+  );
+}
+const validDuration = (value: unknown): value is number =>
+  typeof value === "number" &&
+  value > 0 &&
+  Number.isSafeInteger(value) &&
+  Number.isSafeInteger(value * 1000 + Date.now());
 function tokens(data: Record<string, unknown>) {
   ensure(
     nonempty(data.access_token) &&
       nonempty(data.refresh_token) &&
-      typeof data.expires_in === "number" &&
-      data.expires_in > 0,
+      validDuration(data.expires_in),
     "百度未返回完整授权信息，请重新连接。",
   );
   ensure(
@@ -271,15 +295,8 @@ export class Account {
     const raw = this.storage.getSecret(this.slot);
     if (!raw) return;
     try {
-      const s: Session = JSON.parse(raw);
-      config(s);
-      ensure(
-        validId(s.id) &&
-          nonempty(s.owner) &&
-          nonempty(s.access) &&
-          nonempty(s.refresh) &&
-          Number.isFinite(s.expires),
-      );
+      const s: unknown = JSON.parse(raw);
+      validateSession(s);
       return s;
     } catch {
       throw new Failure("本机连接记录损坏，请清除后重新授权。");
@@ -295,16 +312,14 @@ export class Account {
     ensure(
       nonempty(d.device_code) &&
         nonempty(d.user_code) &&
-        Number.isFinite(d.expires_in) &&
-        d.expires_in > 0,
+        validDuration(d.expires_in),
     );
     return {
-      code: String(d.device_code),
-      user: String(d.user_code),
+      code: d.device_code,
+      user: d.user_code,
       url: trusted(d.verification_url).href,
       until: Date.now() + 1000 * d.expires_in,
-      wait:
-        1000 * (Number.isFinite(d.interval) && d.interval > 0 ? d.interval : 5),
+      wait: 1000 * (validDuration(d.interval) ? d.interval : 5),
       next: 0,
     };
   }
@@ -331,10 +346,15 @@ export class Account {
       vip_version: "v2",
       access_token: access,
     });
-    ensure(/^[1-9]\d*$/.test(String(u.uk)), "无法识别百度账号，请重新授权。");
+    ensure(
+      (typeof u.uk === "string" ||
+        (typeof u.uk === "number" && Number.isSafeInteger(u.uk))) &&
+        /^[1-9]\d*$/.test(String(u.uk)),
+      "无法识别百度账号，请重新授权。",
+    );
     return {
       id: String(u.uk),
-      name: nonempty(u.netdisk_name) ? String(u.netdisk_name) : "百度网盘账号",
+      name: nonempty(u.netdisk_name) ? u.netdisk_name : "百度网盘账号",
     };
   }
   async connectReadOnly(device: string) {

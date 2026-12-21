@@ -71,7 +71,7 @@ type Root = {
 function metadata(x: object) {
   const bytes = utf8(JSON.stringify(x));
   ensure(bytes.length <= MAX, "存档清单过大，请缩小范围。");
-  return bytes.buffer as ArrayBuffer;
+  return bytes.buffer;
 }
 // Never let a cloud path name an Obsidian config, recovery tree or executable plugin.
 export function archivePath(path: string) {

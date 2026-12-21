@@ -69,6 +69,7 @@ async function pair(t) {
           (next) => {
             state = structuredClone(next);
           },
+          choices ? this.trashFile : undefined,
         );
       },
       async cloud(p) {
@@ -379,7 +380,7 @@ for (const scenario of ["withdraw", "keep-name", "edit-again", "stale"]) {
         }
         assert.equal(row.kind, "远程删除");
         assert.deepEqual(await b.read(note), mobile);
-        b.v.trash = async (f) => b.v.adapter.rename(f.path, ".trash-test.md");
+        b.trashFile = async (f) => b.v.adapter.rename(f.path, ".trash-test.md");
         await b.sync([[note, row.heads[0].id]]);
         assert((await entries(b.v))[0].protected);
         assert.deepEqual(await b.read(".trash-test.md"), mobile);
@@ -461,8 +462,9 @@ for (const stage of ["before-trash", "after-trash"]) {
       const prior = b.state.base,
         writes = api.uploads.length;
       const trash = async (f) => b.v.adapter.rename(f.path, ".trash-test.md");
-      b.v.trash = async (f, system) => {
-        assert.equal(system, false);
+      b.trashFile = async (...args) => {
+        assert.equal(args.length, 1);
+        const [f] = args;
         if (stage === "after-trash") await trash(f);
         throw Error("trash interruption");
       };
@@ -473,7 +475,7 @@ for (const stage of ["before-trash", "after-trash"]) {
       if (stage === "before-trash") {
         assert.equal((await b.plan()).rows[0].kind, "冲突");
         assert.deepEqual(await b.read(note), utf8("edit").buffer);
-        b.v.trash = trash;
+        b.trashFile = trash;
         await b.sync(choice);
       }
       for (const d of [a, b]) {
@@ -529,7 +531,7 @@ test("disk: late change during protected archive keeps both local paths and resc
     return data;
   };
   let calls = 0;
-  b.v.trash = async () => {
+  b.trashFile = async () => {
     calls++;
   };
   await assert.rejects(b.sync(choice, p), /变化|移动|替换/);
@@ -555,7 +557,7 @@ test("disk: edit after a deletion preview invalidates the decision", async (t) =
   const { b, p, choice, api } = await deletedPair(t);
   const writes = api.uploads.length;
   await b.v.process(b.v.getFileByPath(note), () => "next");
-  b.v.trash = async () => assert.fail("stale delete");
+  b.trashFile = async () => assert.fail("stale delete");
   await assert.rejects(b.sync(choice, p), /预览后本地文件已修改/);
   b.reopen();
   await b.sync();

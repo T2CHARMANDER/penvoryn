@@ -19,6 +19,7 @@ const allowed = [
   "package-lock.json",
   "tsconfig.json",
   "README.md",
+  "README.zh-CN.md",
   "styles.css",
   "scripts/build.mjs",
   "scripts/retired-check.mjs",

@@ -316,6 +316,12 @@ test("archive: malformed listing rows only allow recovery of verified roots, nev
       ...row,
       server_filename: nextId + ".json",
       path: dir + "/roots/" + nextId + ".json",
+      fs_id: [row.fs_id],
+    }),
+    (row) => ({
+      ...row,
+      server_filename: nextId + ".json",
+      path: dir + "/roots/" + nextId + ".json",
       fs_id: "invalid",
     }),
   ]) {
@@ -893,7 +899,14 @@ for (const change of [
     },
   );
 }
-for (const issue of ["lost", "wrong reply", "no delete", "changed roots"]) {
+for (const issue of [
+  "lost",
+  "wrong reply",
+  "no delete",
+  "changed roots",
+  "null item",
+  "async reply",
+]) {
   test("retire stops on uncertain delete: " + issue, async () => {
     const { api, connect, target, roots, block, rootPath } = await rolling(10);
     const writer = await connect(async (req) => {
@@ -902,10 +915,17 @@ for (const issue of ["lost", "wrong reply", "no delete", "changed roots"]) {
       const reply = await api.send(req);
       if (issue === "lost") throw Error("lost");
       if (issue === "wrong reply") reply.json.info[0].path = rootPath(roots[0]);
+      if (issue === "null item") reply.json.info[0] = null;
+      if (issue === "async reply") reply.json.taskid = "task";
       if (issue === "changed roots") api.add(rootPath(block), text("payload"));
       return reply;
     }).archive(target, true);
-    await assert.rejects(writer.retire("block", block, roots));
+    await assert.rejects(
+      writer.retire("block", block, roots),
+      issue === "null item" || issue === "async reply"
+        ? /网盘未确认/
+        : undefined,
+    );
     if (issue === "lost") {
       await writer.retire("block", block, roots);
       assert.equal(removals(api).length, 1);

@@ -16,6 +16,7 @@ const {
   applyBatches,
   utf8,
   loadBinding,
+  uploadBinding,
   saveBinding,
   entries,
   readHistory,
@@ -23,6 +24,7 @@ const {
   MiB,
   Fingerprints,
   planCloudCleanup,
+  planResidue,
   cloudBytes,
 } = require("./fake.cjs");
 const noop = () => {};
@@ -54,7 +56,17 @@ async function pair(intercept) {
         return scan(this.v, this.channel, this.state, noop, auto);
       },
       async sync(choices, auto = false) {
-        this.state = await apply(await this.plan(auto), noop, new Map(choices));
+        this.state = await apply(
+          await this.plan(auto),
+          noop,
+          new Map(choices),
+          defaults,
+          undefined,
+          undefined,
+          choices && !auto
+            ? async (f) => this.v.entries.delete(f.path)
+            : undefined,
+        );
       },
       async add(path, val) {
         return this.v.createBinary(path, utf8(val).buffer);
@@ -141,6 +153,317 @@ test("scope: stale transfer cannot publish an excluded path", async () => {
   a.state.exclude = "A.md";
   await assert.rejects(apply(p, noop), /规则已变化/);
   assert.equal(api.uploads.length, before);
+});
+const staleConfig = /配置目录已变化/;
+const scopedNote = "Sandbox/a.md";
+test("config pin: unchanged custom settings stay excluded on both devices", async () => {
+  const { a, b } = await pair();
+  a.v.configDir = b.v.configDir = "Private";
+  await a.add("Private/local.md", "skip");
+  await a.add(scopedNote, "shared");
+  await a.sync();
+  await b.sync();
+  assert.equal(text(b.v, scopedNote), "shared");
+  assert.equal(b.v.getFileByPath("Private/local.md"), undefined);
+  b.v.configDir = "Sandbox";
+  await assert.rejects(b.plan(), /受保护路径/);
+});
+test("config pin: switching during preview stops before reading a now protected file", async () => {
+  const { a } = await pair();
+  await a.add(scopedNote, "local");
+  let reads = 0;
+  const read = a.v.readBinary;
+  a.v.readBinary = async (file) => {
+    reads++;
+    return read(file);
+  };
+  await assert.rejects(
+    scan(a.v, a.channel, a.state, (msg) => {
+      if (msg.includes(scopedNote)) a.v.configDir = "Sandbox";
+    }),
+    staleConfig,
+  );
+  assert.equal(reads, 0);
+});
+for (const phase of [
+  "preview",
+  "auto",
+  "checkpoint",
+  "read",
+  "send",
+  "index",
+  "commit",
+]) {
+  test("config pin: upload invalidated at " + phase, async () => {
+    const { a, api } = await pair();
+    a.state.controlled = false;
+    await a.add(scopedNote, "synthetic");
+    const p = await a.plan(phase === "auto");
+    const before = api.uploads.length,
+      saves = [];
+    let switched = false;
+    const change = (at) => {
+      if (at === phase && !switched) {
+        switched = true;
+        a.v.configDir = "Sandbox";
+      }
+    };
+    const read = a.v.readBinary;
+    a.v.readBinary = async (file) => {
+      const bytes = await read(file);
+      change("read");
+      return bytes;
+    };
+    for (const method of ["send", "commit"]) {
+      const perform = a.channel[method];
+      a.channel[method] = async (...args) => {
+        const result = await perform(...args);
+        change(method);
+        return result;
+      };
+    }
+    change("preview");
+    change("auto");
+    await assert.rejects(
+      applyBatches(
+        p,
+        (msg) => {
+          if (msg === "提交增量索引") change("index");
+        },
+        new Map(),
+        defaults,
+        (s) => {
+          saves.push(s);
+          change("checkpoint");
+        },
+      ),
+      staleConfig,
+    );
+    assert(saves.every((s) => s.pending && s.base.length === 0));
+    if (["preview", "auto"].includes(phase)) assert.equal(saves.length, 0);
+    const sent = ["send", "index", "commit"].includes(phase);
+    assert.equal(
+      api.uploads.length - before,
+      phase === "commit" ? 2 : sent ? 1 : 0,
+    );
+    assert.equal((await a.channel.list()).length, phase === "commit" ? 1 : 0);
+    if (sent) {
+      a.v.configDir = "config";
+      a.state = saves.at(-1);
+      await a.sync();
+      assert.equal((await a.channel.list()).length, 1);
+      assert.equal(api.uploads.length - before, 2);
+    }
+  });
+}
+for (const phase of ["preview", "fetch", "folder"]) {
+  test("config pin: new download invalidated at " + phase, async () => {
+    const { a, b } = await pair();
+    await a.add(scopedNote, "shared");
+    await a.sync();
+    const p = await b.plan();
+    if (phase === "preview") b.v.configDir = "Sandbox";
+    const fetch = b.channel.fetch,
+      mkdir = b.v.createFolder;
+    b.channel.fetch = async (...args) => {
+      const bytes = await fetch(...args);
+      if (phase === "fetch") b.v.configDir = "Sandbox";
+      return bytes;
+    };
+    b.v.createFolder = async (dir) => {
+      await mkdir(dir);
+      if (phase === "folder") b.v.configDir = "Sandbox";
+    };
+    await assert.rejects(apply(p, noop), staleConfig);
+    assert(!b.v.entries.has(scopedNote));
+    if (phase !== "folder") assert(!b.v.dirs.has("Sandbox"));
+  });
+}
+for (const phase of ["replace", "delete", "process"]) {
+  test("config pin: protected write invalidated at " + phase, async () => {
+    const { a, b } = await pair();
+    await a.add(scopedNote, "base");
+    await a.sync();
+    await b.sync();
+    if (phase === "delete") {
+      a.v.entries.delete(scopedNote);
+      await a.sync([[scopedNote, "delete"]]);
+    } else {
+      await a.edit(scopedNote, "cloud");
+      await a.sync();
+    }
+    const p = await b.plan();
+    const choices =
+      phase === "delete"
+        ? new Map([[scopedNote, p.rows[0].heads[0].id]])
+        : new Map();
+    const read = b.v.adapter.readBinary,
+      process = b.v.process;
+    b.v.adapter.readBinary = async (file) => {
+      const bytes = await read(file);
+      if (phase !== "process") b.v.configDir = "Sandbox";
+      return bytes;
+    };
+    b.v.process = async (...args) => {
+      if (phase === "process") b.v.configDir = "Sandbox";
+      return process(...args);
+    };
+    const forbidden = () => assert.fail("unexpected deletion or checkpoint");
+    await assert.rejects(
+      applyBatches(p, noop, choices, defaults, forbidden, forbidden),
+      staleConfig,
+    );
+    assert.equal(text(b.v, scopedNote), "base");
+    b.v.configDir = "config";
+    b.v.adapter.readBinary = read;
+    const [record] = await entries(b.v);
+    assert.deepEqual(
+      (await readHistory(b.v, record)).data,
+      utf8("base").buffer,
+    );
+  });
+}
+for (const phase of ["rename", "failed create", "occupied", "before removal"]) {
+  test("config pin: preserve attachment staging at " + phase, async () => {
+    const { a, b } = await pair();
+    const path = "Sandbox/a.bin";
+    a.state.attachments = b.state.attachments = true;
+    await a.add(path, "base");
+    await a.sync();
+    await b.sync();
+    await a.edit(path, "peer");
+    await a.sync();
+    const rename = b.v.adapter.rename,
+      create = b.v.createBinary.bind(b.v),
+      read = b.v.adapter.readBinary;
+    b.v.adapter.rename = async (from, to) => {
+      await rename(from, to);
+      if (phase === "rename") b.v.configDir = "Sandbox";
+    };
+    b.v.createBinary = async (p, data) => {
+      if (phase === "failed create" || phase === "occupied") {
+        if (phase === "occupied") await create(p, utf8("other").buffer);
+        b.v.configDir = "Sandbox";
+        throw Error("interrupted");
+      }
+      return create(p, data);
+    };
+    b.v.adapter.readBinary = async (p) => {
+      const data = await read(p);
+      if (
+        phase === "before removal" &&
+        p.includes("/pending-") &&
+        b.v.entries.has(path)
+      )
+        b.v.configDir = "Sandbox";
+      return data;
+    };
+    await assert.rejects(b.sync(), staleConfig);
+    if (phase === "occupied") assert.equal(text(b.v, path), "other");
+    else if (phase === "before removal") assert.equal(text(b.v, path), "peer");
+    else assert(!b.v.entries.has(path));
+    const staged = [...b.v.entries.keys()].find((p) => p.includes("/pending-"));
+    assert.equal(text(b.v, staged), "base");
+    b.v.configDir = "config";
+    b.v.adapter.rename = rename;
+    b.v.createBinary = create;
+    b.v.adapter.readBinary = read;
+    if (phase === "occupied") {
+      assert.equal((await b.plan()).rows[0].kind, "冲突");
+      await b.sync();
+      assert.equal(text(b.v, path), "other");
+      assert.equal(text(b.v, staged), "base");
+      return;
+    }
+    await b.sync();
+    assert.equal(text(b.v, path), "peer");
+    assert(!b.v.entries.has(staged));
+    assert.equal((await entries(b.v)).length, 1);
+  });
+}
+test("config pin: revision checks cannot restore into newly protected folders", async () => {
+  const v = vault();
+  await assert.rejects(
+    rollback(
+      v,
+      scopedNote,
+      undefined,
+      utf8("saved").buffer,
+      noop,
+      defaults,
+      async () => {
+        v.configDir = "Sandbox";
+      },
+    ),
+    staleConfig,
+  );
+  assert(!v.dirs.has("Sandbox"));
+  assert(!v.entries.has(scopedNote));
+});
+test("config pin: history and cleanup previews expire with the original scope", async () => {
+  const { a, api, preview } = await versions();
+  const plan = await preview();
+  const viewed = await fileVersions(a.v, a.channel, a.state, "file.md", noop);
+  a.v.configDir = "Other";
+  await assert.rejects(viewed.check(), staleConfig);
+  await assert.rejects(plan.execute(true, noop), staleConfig);
+  assert(!api.calls.some((c) => c.url.includes("filemanager")));
+});
+test("config pin: a later batch cannot adopt the new configuration", async () => {
+  const { a } = await pair();
+  for (let i = 0; i < 101; i++) await a.add("Sandbox/" + i + ".md", "data");
+  const p = await a.plan();
+  let checkpoint;
+  await assert.rejects(
+    applyBatches(p, noop, new Map(), defaults, (s) => {
+      checkpoint = s;
+      if (!s.pending) a.v.configDir = "Sandbox";
+    }),
+    staleConfig,
+  );
+  assert.equal(checkpoint.base.length, 100);
+  assert.equal(checkpoint.ready, false);
+  assert.equal((await a.channel.list()).length, 1);
+  a.v.configDir = "config";
+  a.state = checkpoint;
+  await a.sync();
+  assert.equal(a.state.base.length, 101);
+  assert.equal((await a.channel.list()).length, 2);
+});
+test("config pin: retired drafts cannot be removed from an expired preview", async () => {
+  const { a, api } = await pair();
+  await a.add(scopedNote, "data");
+  const commit = a.channel.commit;
+  a.channel.commit = async () => {
+    throw Error("offline");
+  };
+  await assert.rejects(
+    applyBatches(await a.plan(), noop, new Map(), defaults, (s) => {
+      a.state = s;
+    }),
+    /offline/,
+  );
+  a.channel.commit = commit;
+  await a.edit(scopedNote, "changed");
+  await a.sync();
+  const p = await planResidue(a.v, a.channel, a.state, noop, future());
+  assert.equal(p.items.length, 1);
+  a.v.configDir = "Sandbox";
+  await assert.rejects(
+    p.execute(true, noop, () => assert.fail("unexpected checkpoint")),
+    staleConfig,
+  );
+  assert(!api.calls.some((c) => c.url.includes("filemanager")));
+});
+test("config pin: a changed history directory cannot be listed during scan", async () => {
+  const { a } = await pair();
+  a.state.attachments = true;
+  a.v.adapter.exists = async () => {
+    a.v.configDir = ".bvs-history-v1";
+    return true;
+  };
+  a.v.adapter.list = async () => assert.fail("unexpected history listing");
+  await assert.rejects(a.plan(), staleConfig);
 });
 test("scope: history and stale cleanup respect the same exclusion", async () => {
   const { a, api, preview } = await versions();
@@ -1143,6 +1466,106 @@ test("bad history readback or interrupted attachment replacement preserves the o
   await b.sync();
   assert.equal(text(b.v, "img.png"), "changed");
 });
+test("an explicit host cancellation never advances the baseline even if another app moved the file", async () => {
+  const { a, b } = await pair();
+  const path = "test.md";
+  await a.add(path, "base");
+  await a.sync();
+  await b.sync();
+  a.v.entries.delete(path);
+  await a.sync([[path, "delete"]]);
+  const plan = await b.plan();
+  const choice = new Map([[path, plan.rows[0].heads[0].id]]);
+  const prior = structuredClone(b.state.base);
+  await assert.rejects(
+    applyBatches(
+      plan,
+      noop,
+      choice,
+      defaults,
+      () => assert.fail("cancelled deletion was recorded"),
+      async (file) => {
+        await b.v.rename(file, "elsewhere.md");
+        return false;
+      },
+    ),
+    /取消或未完成/,
+  );
+  assert.deepEqual(b.state.base, prior);
+  assert.equal(text(b.v, "elsewhere.md"), "base");
+  assert((await entries(b.v))[0].protected);
+});
+for (const result of [undefined, true]) {
+  test(
+    "host deletion requires an explicit decision, verified history and actual success: " +
+      result,
+    async () => {
+      const { a, b } = await pair();
+      const path = "test.md";
+      await a.add(path, "base");
+      await a.sync();
+      await b.sync();
+      a.v.entries.delete(path);
+      await a.sync([[path, "delete"]]);
+      const before = structuredClone(b.state.base);
+      b.v.trash = () => assert.fail("no fallback to Vault.trash");
+      await b.sync(undefined, true);
+      const plan = await b.plan();
+      const head = plan.rows[0].heads[0];
+      const choices = new Map([[path, head.id]]);
+      const saves = [];
+      const remove = (trashFile) =>
+        applyBatches(
+          plan,
+          noop,
+          choices,
+          defaults,
+          (s) => saves.push(s),
+          trashFile,
+        );
+      await assert.rejects(remove(), /文件管理器/);
+      assert.equal((await entries(b.v)).length, 0);
+      const verify = async (file) => {
+        assert.equal(file, b.v.getFileByPath(path));
+        const records = await entries(b.v);
+        assert.equal(records.length, 1);
+        assert(records[0].protected);
+        assert.deepEqual(
+          (await readHistory(b.v, records[0])).data,
+          utf8("base").buffer,
+        );
+      };
+      await assert.rejects(
+        remove(async (file) => {
+          await verify(file);
+          throw Error("host refused deletion");
+        }),
+        /host refused deletion/,
+      );
+      for (const response of [false, true, undefined]) {
+        await assert.rejects(
+          remove(async (file) => {
+            await verify(file);
+            return response;
+          }),
+          /取消或未完成/,
+        );
+      }
+      assert.equal(text(b.v, path), "base");
+      assert.deepEqual(b.state.base, before);
+      assert.equal(saves.length, 0);
+      const next = await remove(async (file) => {
+        await verify(file);
+        assert(b.v.entries.delete(file.path));
+        return result;
+      });
+      assert.deepEqual(saves, [next]);
+      assert.equal(new Map(next.base).get(path), head.id);
+      assert(!b.v.entries.has(path));
+      assert.equal((await entries(b.v)).length, 1);
+    },
+  );
+}
 for (const change of [
   "rename",
   "replace",
@@ -1195,11 +1618,19 @@ for (const change of [
       }
       const prior = structuredClone(b.state.base);
       const trashed = [];
-      b.v.trash = async (f) => {
+      const trashFile = async (f) => {
         trashed.push(f.path);
       };
       await assert.rejects(
-        apply(plan, noop, new Map([[path, id]])),
+        apply(
+          plan,
+          noop,
+          new Map([[path, id]]),
+          defaults,
+          undefined,
+          undefined,
+          trashFile,
+        ),
         /变化|移动|替换/,
       );
       assert.deepEqual(trashed, []);
@@ -1450,6 +1881,53 @@ test("persistent binding, state loss or device swap cannot silently reuse a diff
   assert.throws(() => loadBinding(app));
   saveBinding(app);
   assert(!loadBinding(app));
+});
+test("binding rejects malformed nested values and keeps v1 defaults and v2 mode isolated", async () => {
+  const { a } = await pair();
+  await a.add("keep.md", "original");
+  await a.sync();
+  const [id, commit] = a.state.cache[0];
+  let value = a.state;
+  const app = { loadLocalStorage: () => value };
+  assert.deepEqual(loadBinding(app), a.state);
+  const draft = {
+    rev: uuid(),
+    proof: id,
+    retired: 0,
+    files: [{ path: "keep.md", hash: id, size: 8 }],
+  };
+  for (const changed of [
+    { pending: null },
+    { pending: { rev: uuid(), signature: id, time: "1" } },
+    { drafts: [null] },
+    { drafts: [{ ...draft, files: [null] }] },
+    { drafts: [{ ...draft, files: [{ ...draft.files[0], number: "1" }] }] },
+    { drafts: [{ ...draft, retired: 1 }] },
+    { cache: [[id, { ...commit, changes: [null] }]] },
+    {
+      cache: [
+        [id, { ...commit, changes: [{ ...commit.changes[0], parents: [1] }] }],
+      ],
+    },
+    { base: [[{}, id]] },
+    { network: "invalid" },
+  ]) {
+    value = { ...a.state, ...changed };
+    assert.throws(() => loadBinding(app), /绑定记录损坏/);
+  }
+  value = {
+    v: 2,
+    purpose: "upload",
+    id: uuid(),
+    device: uuid(),
+    name: "demo",
+    last: "",
+  };
+  assert.deepEqual(uploadBinding(app), value);
+  assert.equal(loadBinding(app), undefined);
+  value.auto = true;
+  assert.throws(() => uploadBinding(app), /上传模式记录异常/);
+  assert.throws(() => loadBinding(app), /上传模式记录异常/);
 });
 test("storage pressure: keep every known ID and baseline, rebuild verified payloads once on restart", async () => {
   const { a, api } = await versions();
