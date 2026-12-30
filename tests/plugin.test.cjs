@@ -19,6 +19,7 @@ async function launch({
   const actions = new Map();
   const dropdowns = new Map();
   const toggles = new Map();
+  const rowClasses = new Map();
   const primary = new Set();
   const commands = new Map(),
     events = new Map(),
@@ -54,6 +55,11 @@ async function launch({
     isConnected: true,
     empty() {},
     addClass() {},
+    classes: new Set(),
+    toggleClass(name, active) {
+      if (active) this.classes.add(name);
+      else this.classes.delete(name);
+    },
     setText(value) {
       display.push(value);
       this.text = value;
@@ -191,6 +197,10 @@ async function launch({
       }
     },
     Setting: class {
+      setClass(name) {
+        this.rowClass = name;
+        return this;
+      }
       addDropdown(cb) {
         const field = this.label;
         const input = { options: [] };
@@ -262,6 +272,7 @@ async function launch({
       }
       setName(label) {
         display.push(label);
+        rowClasses.set(label, this.rowClass);
         this.label = label;
         return this;
       }
@@ -318,6 +329,7 @@ async function launch({
           actions.clear();
           buttons.clear();
           toggles.clear();
+          rowClasses.clear();
           dropdowns.clear();
           primary.clear();
         };
@@ -447,6 +459,7 @@ async function launch({
     actions,
     dropdowns,
     toggles,
+    rowClasses,
     primary,
     commands,
     events,
@@ -2037,6 +2050,8 @@ test("copy uses icon only, tolerates denied access, clears feedback and rejects 
   await copy.onclick();
   assert.equal(n, 1);
   assert.match(w.status.text, /复制失败/);
+  assert.equal(w.status.role, "status");
+  assert.notEqual(w.status.copied, "true");
   assert.equal(copy.disabled, false);
   w.navigator.clipboard = {
     writeText: async (code) => {
@@ -2047,16 +2062,20 @@ test("copy uses icon only, tolerates denied access, clears feedback and rejects 
   await copy.onclick();
   assert.equal(n, 2);
   assert.equal(copy.icon, "check");
+  assert.equal(w.status.copied, "true");
+  assert.equal(w.status.text, "已复制授权码。");
   assert.equal(w.feedback.size, 1);
   const t = [...w.feedback.values()][0];
   assert.equal(t.ms, 1600);
   t.fn();
   assert.equal(copy.icon, "copy");
   assert.equal(w.status.text, "");
+  assert.equal(w.status.copied, "false");
   h.clock.offset += 86400000;
   await copy.onclick();
   assert.equal(n, 2);
   assert.match(w.status.text, /已过期/);
+  assert.notEqual(w.status.copied, "true");
   h.plugin.active.close();
   await copy.onclick();
   assert.equal(n, 2);
@@ -2166,6 +2185,40 @@ for (const leave of [false, true])
       phone.plugin.onunload();
     },
   );
+for (const mobile of [false, true])
+  test(
+    "dialog layout follows the rendered page, mobile=" + mobile,
+    async () => {
+      const h = await launch({ mobile });
+      await attach(h);
+      const { classes } = h.plugin.active.modalEl;
+      const checkPage = (back, footer) => {
+        assert.equal(classes.has("penvoryn-with-back"), back);
+        assert.equal(h.buttons.has("返回上一级"), back);
+        assert.equal(classes.has("penvoryn-with-footer"), footer);
+        for (const [name, cls] of h.rowClasses)
+          assert.equal(
+            cls === "penvoryn-toggle-row",
+            h.toggles.has(name),
+            name,
+          );
+      };
+      checkPage(false, false);
+      assert(h.toggles.has("前台自动同步"));
+      await h.actions.get("传输规则")();
+      checkPage(true, mobile);
+      assert(h.toggles.has("新文件上传前确认"));
+      assert.equal(h.rowClasses.get("排除路径（可留空）"), "penvoryn-path-row");
+      await h.buttons.get("返回上一级").onclick();
+      checkPage(false, false);
+      await h.actions.get("管理连接")();
+      checkPage(true, false);
+      await h.buttons.get("返回上一级").onclick();
+      checkPage(false, false);
+      h.plugin.onunload();
+    },
+  );
+
 test("mobile rule tap survives IME resizing, never saves on swipe or before review", async () => {
   const h = await launch({ mobile: true });
   await attach(h);
@@ -2231,6 +2284,7 @@ test("mobile rule tap survives IME resizing, never saves on swipe or before revi
   await new Promise((r) => setImmediate(r));
   assert.equal(intercepted, 1);
   assert.equal(form.title, "核对新规则");
+  assert(!form.modalEl.classes.has("penvoryn-with-footer"));
   assert(!form.titleEl.action);
   assert(!button.isConnected);
   assert(!button.parentElement.isConnected);
@@ -2240,6 +2294,7 @@ test("mobile rule tap survives IME resizing, never saves on swipe or before revi
   assert.equal(h.plugin.service.s.exclude, "");
   await h.buttons.get("返回上一级").onclick();
   assert.equal(form.title, "传输规则");
+  assert(form.modalEl.classes.has("penvoryn-with-footer"));
   await h.actions.get("保存规则")();
   assert.equal(form.title, "核对新规则");
   assert(h.display.some((line) => line.includes(exclusion)));
@@ -2868,7 +2923,11 @@ test("mobile Android keyboard overlays a constant viewport: resize tracks focuse
     /\.modal-container\.penvoryn-layer\s*\{[^}]*padding[^;]*--keyboard-height/,
   );
   assert(!css.includes("penvoryn-rule-action"));
-  assert(!css.includes(".penvoryn-dialog.modal:has(textarea"));
+  assert.doesNotMatch(css, /:has\s*\(|clip-path\s*:/i);
+  assert.match(
+    css,
+    /\.penvoryn-copy-status:empty,\s*\.penvoryn-center \.penvoryn-copy-status\[data-copied="true"\]\s*\{[^}]*opacity:\s*0;[^}]*pointer-events:\s*none;/,
+  );
   assert.match(
     css,
     /\.penvoryn-dialog\.modal\s*\{[^}]*align-self:\s*center;[^}]*height:\s*var\(--penvoryn-size\)/,

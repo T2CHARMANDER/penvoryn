@@ -177,7 +177,8 @@
   width: 1px;
   height: 1px;
   overflow: hidden;
-  clip-path: inset(50%);
+  opacity: 0;
+  pointer-events: none;
   white-space: nowrap;
 }
 .penvoryn-center .penvoryn-code {
@@ -252,7 +253,7 @@
 .penvoryn-dialog.modal .modal-header {
   flex-shrink: 0;
 }
-.penvoryn-dialog.modal .modal-title:has(.penvoryn-back) {
+.penvoryn-dialog.modal.penvoryn-with-back .modal-title {
   display: flex;
   align-items: center;
   gap: var(--size-4-2);
@@ -360,18 +361,18 @@
 .is-mobile .penvoryn-center .setting-item-control {
   width: 100%;
 }
-.is-mobile .penvoryn-center .setting-item:has(.checkbox-container) {
+.is-mobile .penvoryn-center .setting-item.penvoryn-toggle-row {
   align-items: center;
   flex-flow: row nowrap;
 }
-.is-mobile .penvoryn-center .setting-item-control:has(.checkbox-container) {
+.is-mobile .penvoryn-center .penvoryn-toggle-row .setting-item-control {
   width: auto;
   flex: 0 0 auto;
 }
-.is-mobile .penvoryn-dialog.modal .modal-header:has(.penvoryn-back) {
+.is-mobile .penvoryn-dialog.modal.penvoryn-with-back .modal-header {
   padding-block: var(--size-4-3) var(--size-4-1);
 }
-.is-mobile .penvoryn-dialog.modal .modal-title:has(.penvoryn-back) {
+.is-mobile .penvoryn-dialog.modal.penvoryn-with-back .modal-title {
   margin: 0;
   text-align: start;
   gap: var(--size-4-1);
@@ -395,15 +396,15 @@
   width: 100%;
   min-height: 44px;
 }
-.is-mobile .penvoryn-dialog:has(.penvoryn-rule-footer) .penvoryn-center {
+.is-mobile .penvoryn-dialog.penvoryn-with-footer .penvoryn-center {
   padding-bottom: var(--size-4-2);
 }
-.is-mobile .penvoryn-dialog:has(.penvoryn-rule-footer) .setting-item {
+.is-mobile .penvoryn-dialog.penvoryn-with-footer .setting-item {
   padding-block: var(--size-4-2);
 }
 .is-mobile
-  .penvoryn-dialog:has(.penvoryn-rule-footer)
-  .setting-item:has(textarea) {
+  .penvoryn-dialog.penvoryn-with-footer
+  .setting-item.penvoryn-path-row {
   padding-bottom: 0;
 }
 .is-mobile .penvoryn-dialog .penvoryn-center textarea {
@@ -419,7 +420,7 @@
     padding-block: 0;
   }
   .is-mobile .penvoryn-dialog.modal .modal-header,
-  .is-mobile .penvoryn-dialog.modal .modal-header:has(.penvoryn-back) {
+  .is-mobile .penvoryn-dialog.modal.penvoryn-with-back .modal-header {
     margin-block: 0;
     padding-block: 0;
     height: auto;
@@ -440,7 +441,7 @@
   .is-mobile
     .penvoryn-dialog.modal
     .penvoryn-center
-    .setting-item:has(textarea) {
+    .setting-item.penvoryn-path-row {
     padding-block: 0;
     margin-block: 0;
     gap: 2px;
@@ -448,7 +449,7 @@
   .is-mobile
     .penvoryn-dialog.modal
     .penvoryn-center
-    .setting-item:has(textarea)
+    .setting-item.penvoryn-path-row
     .setting-item-control {
     margin-block: 0;
     padding-block: 0;

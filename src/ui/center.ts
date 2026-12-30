@@ -219,7 +219,9 @@ export class Center extends Modal {
     this.modalEl.addClass("penvoryn-dialog");
     this.resize();
     if (Platform.isMobile) {
-      const win = this.contentEl.win as Window & typeof globalThis;
+      const win = this.contentEl.win as Window & {
+        ResizeObserver?: typeof ResizeObserver;
+      };
       win.visualViewport?.addEventListener("resize", this.resize);
       // Android can overlay an unchanged visual viewport. Observe the actual
       // scroll area after Obsidian updates its keyboard inset as well.
@@ -421,7 +423,9 @@ export class Center extends Modal {
     this.setTitle(frame.title);
     const page = (this.result = this.contentEl.createDiv());
     page.setAttribute("role", "status");
-    if (frame.parent !== null) {
+    const hasBack = frame.parent !== null;
+    this.modalEl.toggleClass("penvoryn-with-back", hasBack);
+    if (hasBack) {
       const back = this.titleEl.createEl("button", {
         type: "button",
         cls: "clickable-icon penvoryn-back",
@@ -434,6 +438,7 @@ export class Center extends Modal {
       };
     }
     frame.draw();
+    this.modalEl.toggleClass("penvoryn-with-footer", Boolean(this.footer));
     this.contentEl.scrollTop = frame.top;
   }
 
@@ -523,6 +528,7 @@ export class Center extends Modal {
     const page = this.result;
     const enabled = automated(s);
     new Setting(this.contentEl)
+      .setClass("penvoryn-toggle-row")
       .setName(label)
       .setDesc(
         sync
@@ -1192,6 +1198,7 @@ export class Center extends Modal {
         set: (value: boolean) => void,
       ) => {
         new Setting(this.contentEl)
+          .setClass("penvoryn-toggle-row")
           .setName(name)
           .setDesc(desc)
           .addToggle((t) => {
@@ -1279,6 +1286,7 @@ export class Center extends Modal {
         );
       };
       new Setting(this.contentEl)
+        .setClass("penvoryn-path-row")
         .setName("排除路径（可留空）")
         .setDesc(
           "每行一个库内路径。自动排除配置、隐藏项、历史和部分密钥文件；不检查笔记正文中的隐私。",

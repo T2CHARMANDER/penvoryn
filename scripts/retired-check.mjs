@@ -58,7 +58,7 @@ const checks = [
   ],
   ["非独占还原", /\.adapter\.writeBinary\(\s*path,\s*data\s*\)/],
   ["绕过宿主删除偏好", /\.trash\s*\(/],
-  ["旧跨窗存储引用", /\bglobalThis\.indexedDB\b/],
+  ["跨窗口全局对象引用", /\bglobalThis\b/],
   ["无基线暂存", /["']\/BVS-History-["']\s*\+/],
   ["旧探针", /旧探针数据|\blarge\s*=\s*initial\.accepted\.filter/],
   ["旧 ZIP 操作", /另存为 ZIP|本地 ZIP 导出|恢复旧备份|旧版 ZIP|备份到网盘/],
@@ -115,8 +115,9 @@ for (const file of [...files, dist + "main.js", dist + "manifest.json"]) {
 }
 for (const file of ["styles.css", dist + "styles.css"]) {
   const css = await read(file);
-  if (/penvoryn-rule-action|\.penvoryn-dialog\.modal:has\(textarea/.test(css))
-    failures.push(file + ": 输入页旧置顶或标题保存");
+  if (/penvoryn-rule-action/.test(css)) failures.push(file + ": 标题保存");
+  if (/:has\s*\(|clip-path\s*:/i.test(css))
+    failures.push(file + ": 旧布局反查或复制反馈裁剪");
   if (/\.bvs-/.test(css)) failures.push(file + ": 旧版样式");
   if (/penvoryn-rule-save|~\s*\.setting-item\s+textarea/.test(css))
     failures.push(file + ": 旧键盘占位");
