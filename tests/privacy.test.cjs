@@ -28,19 +28,25 @@ test("both standalone guides are linked and included in public source", async ()
       "检查授权",
       "创建远程库",
       "加入远程库",
-      "启用前台自动同步",
-      "受控上传",
+      "传输模式",
+      "上传至云端",
+      "下载至本机",
+      "传输规则",
+      "历史与恢复",
+      "查看同步差异",
+      "前台自动同步",
+      "新文件上传前确认",
       "仅同步笔记",
       "仅 Wi-Fi",
       "不限制",
       "4 MiB",
       "100 MiB",
-      "确认启用上传",
-      "确认停用上传",
-      "核验并继续清理",
-      "找回存档",
+      "自动上传",
+      "查看恢复点",
+      "检查旧版",
       "选中整个文件夹",
-      "确认还原到新目录",
+      "打开控制中心",
+      "16 MiB",
       "main.js",
       "manifest.json",
       "styles.css",
@@ -50,7 +56,7 @@ test("both standalone guides are linked and included in public source", async ()
       assert.ok(section.includes(phrase), phrase);
     assert.doesNotMatch(
       section,
-      /开发档案|测试流程|npm (?:run|test)|QINGZHU_|#1-找到插件/,
+      /确认停用上传|确认启用上传|受控上传|打开同步中心|开发档案|测试流程|npm (?:run|test)|QINGZHU_|#1-找到插件/,
     );
   }
 });
@@ -142,6 +148,16 @@ test("release scan rejects private literals without printing their values", asyn
     'const AppSecret = "' + synthetic + '"',
     JSON.stringify({ refresh_token: synthetic }),
     "https://example.invalid/?access_token=" + synthetic,
+    "https://example.invalid/?client_secret%3D" + synthetic,
+    "https://example.invalid/?user_code=" + "a".repeat(6),
+    "Bearer " + synthetic,
+    [
+      "const token",
+      String.fromCharCode(96) + synthetic + String.fromCharCode(96),
+    ].join(" = "),
+    synthetic + "@example.invalid",
+    "13" + "2".repeat(9),
+    "/data/" + "user/0/" + synthetic,
     "/apps/" + synthetic,
     "C:" + "\\Users\\" + synthetic,
     ["192", "168", "24", "7"].join("."),
@@ -157,4 +173,27 @@ test("release scan rejects private literals without printing their values", asyn
   checkText("src/demo.ts", "client_secret: config.secret, access_token: token");
   checkText("README.md", "/apps/DemoNotes");
   checkText("README.zh-CN.md", "/apps/DemoNotes");
+});
+test("a release overlay must reject obsolete tests as well as source modules and development files", async () => {
+  const { verifyRelease, checkPublicTree } =
+    await import("../scripts/public-files.mjs");
+  const src = await verifyRelease();
+  const paths = [...src.keys(), "LICENSE"];
+  checkPublicTree(paths);
+  for (const path of [
+    "src/sync.ts",
+    "tests/old.cjs",
+    "data.json",
+    "src/extra.md",
+    ".runtime/probe",
+    "main.js",
+    "README.md",
+    "tests/file.env",
+  ]) {
+    assert.throws(() => checkPublicTree([...paths, path]), /tree/);
+  }
+  assert.throws(
+    () => checkPublicTree(paths.filter((p) => p !== "styles.css")),
+    /tree/,
+  );
 });

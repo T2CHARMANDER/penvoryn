@@ -1,41 +1,13 @@
 import { sha256 } from "@noble/hashes/sha2.js";
-import {
-  ensure,
-  MAX,
-  digest,
-  hex,
-  validId,
-  utf8,
-  json,
-  type Report,
-} from "./core";
-import { portablePart } from "./obsidian/vault-preview";
+import { ensure, MAX, digest, hex, validId, json, type Report } from "./core";
+import { isSyncPath } from "./obsidian/vault-preview";
 
 export type ArchiveStore = {
-  put(
-    kind: "block" | "root",
-    id: string,
-    data: ArrayBuffer,
-    expectedRoots?: readonly string[],
-  ): Promise<boolean>;
   get(kind: "block" | "root", id: string): Promise<ArrayBuffer>;
   roots(): Promise<string[]>;
-  incomplete?(): boolean;
-  available?(): Promise<number>;
-  retire?(
-    kind: "root" | "block",
-    key: string,
-    expectedRoots: readonly string[],
-  ): Promise<void>;
+  modified?(key: string): number;
 };
 export const archiveFileMax = 100 * 1024 * 1024;
-export type ArchiveInput = {
-  path: string;
-  size: number;
-  read(): Promise<ArrayBuffer>;
-  chunks?(): AsyncIterable<ArrayBuffer>;
-};
-export type ArchiveSource = () => ArchiveInput[];
 export type ArchiveSink = (path: string, data: ArrayBuffer) => Promise<void>;
 export type ArchiveStreamSink = (
   path: string,
@@ -54,7 +26,6 @@ export const archiveCountMax = maxReferences * filesPerPage;
 // they are independent of body bytes and the provider's storage quota.
 const metadataBudget = 512 * 1024 ** 2;
 const tooMuchMetadata = "存档清单过大，超出本机安全核验范围，已停止。";
-const changed = "存档范围或内容已变化。请停止编辑，重新预检。";
 const invalid = "存档数据不完整或格式不支持，已停止。";
 const isHash = (n: unknown): n is string =>
   typeof n === "string" && /^[0-9a-f]{64}$/.test(n);
@@ -68,20 +39,12 @@ type Root = {
   pages: string[];
   emptyDirs?: string[];
 };
-function metadata(x: object) {
-  const bytes = utf8(JSON.stringify(x));
-  ensure(bytes.length <= MAX, "存档清单过大，请缩小范围。");
-  return bytes.buffer;
-}
 // Never let a cloud path name an Obsidian config, recovery tree or executable plugin.
 export function archivePath(path: string) {
   return (
-    typeof path === "string" &&
-    path.length > 0 &&
+    isSyncPath(path) &&
     path.length <= 960 &&
-    !/^bvs-(?:export|restore|conflict|history)-/i.test(path) &&
-    !/\.(?:pem|key|pfx|p12|kdbx|env|jks|keystore|ovpn)$/i.test(path) &&
-    path.split("/").every((p) => !p.startsWith(".") && portablePart(p))
+    !/\.(?:pem|key|pfx|p12|kdbx|env|jks|keystore|ovpn)$/i.test(path)
   );
 }
 function pathChecker(emptyDirs: readonly string[] = []) {
@@ -133,192 +96,6 @@ function checkTotals(count: number, bytes: number, limit: number) {
       bytes <= limit,
     "存档为空或超过本次预算，已停止。",
   );
-}
-// A page boundary derived from a path keeps most packs stable after inserting a note.
-function boundary(name: string) {
-  let n = 0;
-  for (let i = 0; i < name.length; i++)
-    n = (Math.imul(n, 31) + name.charCodeAt(i)) | 0;
-  return (n & 511) === 0;
-}
-function startsPage(f: ArchiveInput, count: number, used: number) {
-  return (
-    count > 0 &&
-    (used >= MAX ||
-      used + f.size > MAX ||
-      count >= filesPerPage ||
-      boundary(f.path))
-  );
-}
-function inspect(files: ArchiveInput[], id: string, limit: number) {
-  const path = pathChecker();
-  let bytes = 0,
-    pages = 1,
-    count = 0,
-    used = 0;
-  for (const f of files) {
-    path(f.path);
-    ensure(Number.isSafeInteger(f.size) && f.size >= 0, "存档文件大小异常。");
-    if (f.size > archiveFileMax) {
-      ensure(
-        typeof f.chunks === "function",
-        "缺少大文件分块读取能力，未保存。",
-      );
-      // Each large file needs its own v1 page. Reject unrepresentable
-      // manifests before opening a potentially enormous body.
-      const base = metadata({
-        files: [[f.path, f.size, "0".repeat(64)]],
-        blocks: [],
-      });
-      ensure(
-        base.byteLength + Math.ceil(f.size / MAX) * referenceBytes - 1 <= MAX,
-        "单文件分块清单过大，未保存。",
-      );
-    }
-    if (startsPage(f, count, used)) {
-      pages++;
-      count = used = 0;
-    }
-    count++;
-    used += f.size;
-    bytes += f.size;
-  }
-  checkTotals(files.length, bytes, limit);
-  const root: Root = { v: 1, vault: id, count: files.length, bytes, pages: [] };
-  ensure(
-    metadata(root).byteLength + pages * referenceBytes - 1 <= MAX,
-    tooMuchMetadata,
-  );
-  return root;
-}
-
-// Reopen the source on each pass. No pass may fall back to read() for
-// large inputs, including verification after the root has been published.
-async function streamInput(
-  file: ArchiveInput,
-  report: Report,
-  write?: (chunk: ArrayBuffer) => Promise<void>,
-) {
-  ensure(typeof file.chunks === "function", "缺少大文件分块读取能力，未保存。");
-  const hash = sha256.create();
-  let remaining = file.size;
-  for await (const chunk of file.chunks()) {
-    ensure(
-      remaining > 0 &&
-        chunk instanceof ArrayBuffer &&
-        chunk.byteLength === Math.min(MAX, remaining),
-      changed,
-    );
-    report(
-      "核验大文件分块 " +
-        (1 + (file.size - remaining) / MAX) +
-        " / " +
-        Math.ceil(file.size / MAX),
-    );
-    remaining -= chunk.byteLength;
-    hash.update(new Uint8Array(chunk));
-    if (write) await write(chunk);
-  }
-  ensure(!remaining, changed);
-  return hex(hash.digest());
-}
-
-const sorted = (source: ArchiveSource) =>
-  source()
-    .slice()
-    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-export async function saveArchive(
-  source: ArchiveSource,
-  store: ArchiveStore,
-  id: string,
-  report: Report,
-  limit: number,
-  afterCommit?: (verify: () => Promise<void>) => Promise<void>,
-) {
-  ensure(validId(id));
-  const files = sorted(source),
-    root = inspect(files, id, limit);
-  const hashes: string[] = [];
-  let written = 0,
-    reused = 0;
-  const put = async (kind: "block" | "root", data: ArrayBuffer) => {
-    const key = await digest(data);
-    report("正在核验存档对象 " + (written + reused + 1));
-    if (await store.put(kind, key, data)) written++;
-    else reused++;
-    return key;
-  };
-  let page: Page = { files: [], blocks: [] };
-  const pack = new Uint8Array(MAX);
-  let used = 0,
-    metadataBytes = 0;
-  const flush = async () => {
-    if (used) page.blocks.push(await put("block", pack.slice(0, used).buffer));
-    used = 0;
-  };
-  const close = async () => {
-    if (!page.files.length) return;
-    await flush();
-    const encoded = metadata(page);
-    metadataBytes += encoded.byteLength;
-    ensure(metadataBytes <= metadataBudget, tooMuchMetadata);
-    root.pages.push(await put("block", encoded));
-    page = { files: [], blocks: [] };
-  };
-  for (const [i, f] of files.entries()) {
-    if (i % 128 === 0) report("存档读取 " + i + " / " + files.length);
-    if (startsPage(f, page.files.length, used)) await close();
-    if (f.size > archiveFileMax) {
-      const hash = await streamInput(f, report, async (chunk) => {
-        page.blocks.push(await put("block", chunk));
-      });
-      hashes.push(hash);
-      page.files.push([f.path, f.size, hash]);
-      await close();
-      continue;
-    }
-    const data = await f.read();
-    ensure(data.byteLength === f.size, changed);
-    const hash = await digest(data);
-    hashes.push(hash);
-    page.files.push([f.path, f.size, hash]);
-    let pos = 0;
-    while (pos < f.size) {
-      const take = Math.min(MAX - used, f.size - pos);
-      pack.set(new Uint8Array(data, pos, take), used);
-      used += take;
-      pos += take;
-      if (used === MAX) await flush();
-    }
-    if (page.blocks.length) await close();
-  }
-  await close();
-  // Check names again and re-read bodies, including same-size edits with unchanged mtimes.
-  const verifySource = async (stage: string) => {
-    const current = sorted(source);
-    ensure(current.length === files.length, changed);
-    for (const [i, f] of current.entries()) {
-      if (i % 128 === 0) report(stage + i + " / " + files.length);
-      ensure(f.path === files[i]!.path && f.size === files[i]!.size, changed);
-      const hash =
-        f.size > archiveFileMax
-          ? await streamInput(f, report)
-          : await digest(await f.read());
-      ensure(hash === hashes[i], changed);
-    }
-    const last = sorted(source);
-    ensure(
-      last.length === files.length &&
-        last.every(
-          (f, i) => f.path === files[i]!.path && f.size === files[i]!.size,
-        ),
-      changed,
-    );
-  };
-  await verifySource("提交前复核 ");
-  const key = await put("root", metadata(root));
-  if (afterCommit) await afterCommit(() => verifySource("提交后复核 "));
-  return { id: key, written, reused, count: files.length, bytes: root.bytes };
 }
 async function read(store: ArchiveStore, kind: "block" | "root", key: string) {
   ensure(isHash(key), invalid);
@@ -429,36 +206,48 @@ async function checkPages(
   ensure(count === root.count && bytes === root.bytes, invalid);
 }
 
-export async function archiveItems(
+export async function legacyArchive(
   store: ArchiveStore,
   id: string,
   rootId: string,
   report: Report,
 ) {
   const root = await archiveSummary(store, id, rootId);
-  const items: { path: string; size: number }[] = [];
+  const items: {
+    path: string;
+    size: number;
+    hash: string;
+    read: () => AsyncIterable<ArrayBuffer>;
+  }[] = [];
+  const cache = new Map<string, ArrayBuffer>();
+  async function block(id: string) {
+    if (!cache.has(id)) {
+      cache.clear();
+      cache.set(id, await read(store, "block", id));
+    }
+    return cache.get(id)!;
+  }
   await checkPages(store, root, report, (page) => {
-    for (const [path, size] of page.files) items.push({ path, size });
+    let offset = 0;
+    for (const [path, size, hash] of page.files) {
+      const start = offset;
+      offset += size;
+      items.push({
+        path,
+        size,
+        hash,
+        async *read() {
+          if (size === 0) return;
+          if (page.files.length === 1) {
+            for (const key of page.blocks) yield await block(key);
+          } else
+            yield (await block(page.blocks[0]!)).slice(start, start + size);
+        },
+      });
+    }
   });
-  return items;
+  return { items, empty: root.emptyDirs ?? [] };
 }
-
-// No partial answer: a missing or malformed page invalidates the entire
-// reference set. Roots live in a separate namespace and are never added.
-export async function archiveReferences(
-  store: ArchiveStore,
-  id: string,
-  rootId: string,
-  report: Report,
-): Promise<Set<string>> {
-  const root = await archiveSummary(store, id, rootId);
-  const references = new Set(root.pages);
-  await checkPages(store, root, report, (page) => {
-    for (const key of page.blocks) references.add(key);
-  });
-  return references;
-}
-
 // Snapshot user intent before any asynchronous work. Never turn an empty
 // selection or a stale path into a request for the entire archive.
 export function archiveSelection(selection?: ReadonlySet<string>) {

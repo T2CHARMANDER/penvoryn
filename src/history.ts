@@ -4,7 +4,7 @@ import {
   ensure,
   isRecord,
   json,
-  MAX,
+  MAX as BLOCK,
   utf8,
   uuid,
   validId,
@@ -12,6 +12,8 @@ import {
 } from "./core";
 import { inventory, pinConfig } from "./obsidian/vault-preview";
 
+export const memoryLimit = BLOCK * 4;
+const MAX = memoryLimit;
 export const root = ".bvs-history-v1";
 function safeLocation(v: Vault, item: string) {
   return v.configDir.split(/[\\/]/)[0]!.toLowerCase() !== item.toLowerCase();
@@ -30,7 +32,6 @@ export const defaults = {
   count: 10,
   mib: 500,
   protectedMiB: 500,
-  cloud: 2048,
 };
 export type Policy = typeof defaults;
 export const MiB = 1024 * 1024;
@@ -58,7 +59,11 @@ export function policy(app: App) {
   return checked({
     ...defaults,
     attachmentDays: stored?.days ?? defaults.attachmentDays,
-    ...stored,
+    ...Object.fromEntries(
+      Object.entries(stored ?? {}).filter(([k]) =>
+        Object.hasOwnProperty.call(defaults, k),
+      ),
+    ),
   });
 }
 export function savePolicy(app: App, p: Policy) {
@@ -120,6 +125,56 @@ export async function entries(v: Vault, stages?: string[]) {
   }
   guard();
   return items.sort((a, b) => b.time - a.time);
+}
+async function checkedSize(v: Vault, file: string, message: string) {
+  const stat = await v.adapter.stat(file);
+  ensure(
+    stat?.type === "file" && Number.isSafeInteger(stat.size) && stat.size >= 0,
+    message,
+  );
+  return stat.size;
+}
+// Include incomplete large saves in the same protected space accounting,
+// without trusting or reclaiming unverified local bytes.
+export async function largeProtection(v: Vault, except?: string) {
+  const guard = pinHistory(v);
+  let used = 0;
+  if (!(await v.adapter.exists(root))) return 0;
+  guard();
+  for (const file of (await v.adapter.list(root)).files) {
+    if (
+      !file.startsWith(root + "/") ||
+      !/^large-[a-f0-9]{64}\.bin$/.test(file.slice(root.length + 1)) ||
+      file === except
+    )
+      continue;
+    guard();
+    used += await checkedSize(v, file, "大文件保护副本状态未知，未覆盖。");
+  }
+  guard();
+  ensure(Number.isSafeInteger(used));
+  return used;
+}
+export async function staging(v: Vault) {
+  const guard = pinHistory(v);
+  const result = { count: 0, bytes: 0 };
+  if (!(await v.adapter.exists(root))) return result;
+  guard();
+  for (const file of (await v.adapter.list(root)).files) {
+    if (
+      !file.startsWith(root + "/") ||
+      !/^(?:incoming-[a-f0-9]{64}|replace-[a-f0-9]{64}-[a-f0-9]{64})\.bin$/.test(
+        file.slice(root.length + 1),
+      )
+    )
+      continue;
+    guard();
+    result.bytes += await checkedSize(v, file, "暂存文件无法核验。");
+    result.count++;
+  }
+  guard();
+  ensure(Number.isSafeInteger(result.bytes));
+  return result;
 }
 export async function localVersions(v: Vault, path: string) {
   const guard = pinHistory(v);
@@ -265,7 +320,9 @@ export async function archive(
       }
     }
     available =
-      limits.protectedMiB * MiB - items.reduce((n, e) => n + e.bytes, 0);
+      limits.protectedMiB * MiB -
+      items.reduce((n, e) => n + e.bytes, 0) -
+      (await largeProtection(v));
   }
   const kind = protect ? "p" : /\.md$/i.test(path) ? "n" : "a",
     time = Date.now();

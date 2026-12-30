@@ -9,7 +9,7 @@ const {
   retryHistory,
   localVersions,
   removeOrdinary,
-  rollback,
+  Local,
   digest,
   expired,
   collectLegacy,
@@ -26,6 +26,26 @@ const {
   utf8,
 } = require("./fake.cjs");
 const noop = () => {};
+async function rollback(v, path, expected, data, report, limit = defaults) {
+  const local = new Local({ vault: v }, false, limit, report);
+  const file = v.getFileByPath(path);
+  const input = file ? local.input(file) : undefined;
+  if (input) input.hash = expected;
+  else if (expected) throw Error("路径已移除");
+  const hash = await digest(data);
+  async function* chunks() {
+    if (data.byteLength) yield data;
+  }
+  await local.apply(
+    path,
+    input,
+    { size: data.byteLength, hash },
+    chunks(),
+    async () => {},
+    undefined,
+    true,
+  );
+}
 test("alternate between two versions 40 times: two protected payloads, no visible copies", async () => {
   const v = vault({ "a.md": "A" });
   for (let i = 0; i < 40; i++) {
@@ -544,7 +564,9 @@ test("local retention policy roundtrips and rejects invalid input", () => {
     saveLocalStorage: (_, p) => (app.value = structuredClone(p)),
   };
   assert.deepEqual(policy(app), defaults);
-  const next = { ...defaults, mib: 60, days: 4, count: 2, cloud: 1024 };
+  const next = { ...defaults, mib: 60, days: 4, count: 2 };
+  app.value = { ...next, cloud: 1024 };
+  assert.deepEqual(policy(app), next);
   savePolicy(app, next);
   assert.deepEqual(policy(app), next);
   assert.throws(() => savePolicy(app, { ...next, days: NaN }));

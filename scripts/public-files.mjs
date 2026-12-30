@@ -30,6 +30,7 @@ const allowed = [
   "src/baidu/auth.ts",
   "src/baidu/drive.ts",
   "src/core.ts",
+  "src/draft.ts",
   "src/history.ts",
   "src/identity.ts",
   "src/main.ts",
@@ -37,63 +38,66 @@ const allowed = [
   "src/obsidian/desktop-archive.ts",
   "src/obsidian/desktop-stream.ts",
   "src/obsidian/image-preview.ts",
-  "src/obsidian/rotation-log.ts",
   "src/obsidian/vault-preview.ts",
-  "src/residue.ts",
-  "src/sync.ts",
   "src/ui/center.ts",
-  "src/upload.ts",
   ...[
-    "archive-drive",
-    "archive",
-    "auto",
+    "blocks",
+    "catalog",
+    "controller",
+    "ledger",
+    "legacy",
+    "local",
+    "points",
+    "protocol",
+    "state",
+    "transfer",
+  ].map((k) => "src/" + k + ".ts"),
+  ...[
     "baidu",
-    "conflicts",
-    "desktop-stream",
-    "disk",
-    "download",
+    "expiry",
     "history",
     "inventory",
-    "merge-source",
     "plugin",
+    "points",
     "privacy",
-    "residue",
-    "restart",
-    "rotation-log",
+    "protocol",
     "soak-monitor",
-    "sync",
-    "upload-mode",
-  ].map((name) => "tests/" + name + ".test.cjs"),
+    "state",
+    "stream",
+    "transfer",
+  ].map((k) => "tests/" + k + ".test.cjs"),
+  "tests/core-host.cjs",
   "tests/fake.cjs",
   "tests/desktop-host.cjs",
   "tests/disk.cjs",
-  "tests/rotation-fake.cjs",
 ];
 
 // Never log a match, including in a failing build. This is a regression
 // check for common literals, not a replacement for human release review.
 export function checkText(name, raw) {
   if (raw.includes("\0")) throw Error("Binary content in " + name);
-  const text = raw.replace(/\\u([\da-f]{4})/gi, (_, h) =>
-    String.fromCharCode(parseInt(h, 16)),
+  const text = raw.replace(
+    /\\u([\da-f]{4})|\\x([\da-f]{2})|%([\da-f]{2})/gi,
+    (_, u, x, p) => String.fromCharCode(parseInt(u || x || p, 16)),
   );
   const guard = [
     [
       "credential",
-      /\b(?:app[ _-]?(?:key|secret)|secret[ _-]?key|client[ _-]?(?:id|secret)|access[ _-]?token|refresh[ _-]?token|device_code|user_code|authorization|secret|access|refresh|key)["']?\s*[:=]\s*["'](?!baidu-vault-sync-binding-v1["'])[a-z0-9./_+=~-]{12,}/i,
+      /\b(?:app[ _-]?(?:key|secret)|secret[ _-]?key|client[ _-]?(?:id|secret)|(?:access|refresh|api)?[ _-]?token|device_code|user_code|authorization|secret|access|refresh|key)["']?\s*[:=]\s*["'\x60](?!baidu-vault-sync-binding-v1["'])[a-z0-9./_+=~-]{12,}/i,
     ],
     [
       "query",
-      /[?&](?:client_secret|access_token|refresh_token|appkey|device_code)=[a-z0-9_./%-]{8,}/i,
+      /[?&](?:client_secret|client_id|access_token|refresh_token|app_?key|device_code|user_code|token|api_key)=[a-z0-9_./%-]{6,}/i,
     ],
     [
       "key material",
-      /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|(?:github_pat_|ghp_)[a-zA-Z0-9_]{15,}/,
+      /-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|(?:github_pat_|gh[pousr]_|glpat-|sk-proj-|Bearer\s+)[a-zA-Z0-9_.-]{15,}/i,
     ],
     [
       "local path",
-      /[a-z]:[\\/]+(?:users|project|documents and settings)[\\/]+|\/(?:Users|home|storage\/emulated)\/[^/\s]+\/|\/sdcard\//i,
+      /[a-z]:[\\/]+(?:users|project|documents and settings)[\\/]+|\/(?:Users|home|storage\/emulated|data\/user|data\/data)\/[^/\s]+\/|\/sdcard\//i,
     ],
+    ["contact", /[\w.%+-]+@[\w-]+(?:\.[\w-]+)+|(?<!\d)1[3-9]\d{9}(?!\d)/],
     [
       "private address",
       /\b(?:192\.168|172\.(?:1[6-9]|2\d|3[01])|10\.\d{1,3})\.\d{1,3}\.\d{1,3}\b/,
@@ -241,17 +245,40 @@ export async function verifyBundle(manifest, bytes) {
     throw Error("Release main.js differs from the current source build");
 }
 
-export async function verifyRelease() {
-  const source = await readdir(join(root, "src"), {
-    recursive: true,
-    withFileTypes: true,
-  });
-  for (const item of source) {
-    if (item.isDirectory()) continue;
-    const filename = join(item.parentPath, item.name);
-    if (!allowed.some((f) => join(root, f) === filename))
-      throw Error("Review source allowlist before building");
+// Compare the complete set of paths proposed for publication, not only
+// changed files. A repository license is retained separately from the kit.
+export function checkPublicTree(paths) {
+  const required = new Set(allowed);
+  let license = false;
+  for (const name of paths) {
+    if (name === "LICENSE" && !license) {
+      license = true;
+      continue;
+    }
+    if (!required.delete(name))
+      throw Error("Unexpected or duplicate public tree entry");
   }
+  if (required.size) throw Error("Incomplete public tree");
+}
+export async function verifyRelease() {
+  const paths = allowed.filter(
+    (f) => !f.startsWith("src/") && !f.startsWith("tests/"),
+  );
+  for (const dir of ["src", "tests"]) {
+    const source = await readdir(join(root, dir), {
+      recursive: true,
+      withFileTypes: true,
+    });
+    for (const item of source) {
+      if (item.isDirectory()) continue;
+      const file = allowed.find(
+        (f) => join(root, f) === join(item.parentPath, item.name),
+      );
+      if (!file) throw Error("Review source and test tree before building");
+      paths.push(file);
+    }
+  }
+  checkPublicTree(paths);
   const content = new Map();
   for (const name of allowed) content.set(name, await checked(name));
   const manifest = await readReleaseManifest(content);

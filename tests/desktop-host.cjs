@@ -49,11 +49,26 @@ module.exports = function desktopHost(v) {
     async mkdir(full) {
       v.dirs.add(vacant(full));
     },
+    async copyFile(from, to, flags) {
+      assert.equal(flags, 1);
+      const src = v.entries.get(relative(from));
+      assert(src);
+      await v.createBinary(vacant(to), src.data.slice(0));
+    },
+    async unlink(full) {
+      const name = relative(full);
+      assert.match(name, /^\.bvs-history-v1\/incoming-[a-f\d]{64}\.bin$/);
+      assert(v.entries.delete(name));
+    },
     async open(full, flags) {
-      assert.equal(flags, "wx+");
+      assert(["r", "r+", "wx+"].includes(flags));
       // createBinary inserts the file synchronously before the first await.
       // Retain this file object even if another caller replaces its path.
-      const file = await v.createBinary(vacant(full), new ArrayBuffer(0));
+      const file =
+        flags === "wx+"
+          ? await v.createBinary(vacant(full), new ArrayBuffer(0))
+          : v.entries.get(relative(full));
+      assert(file, "ENOENT");
       let closed = false;
       const active = () => assert(!closed, "EBADF");
       return {

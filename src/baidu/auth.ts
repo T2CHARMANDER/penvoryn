@@ -3,14 +3,39 @@ import type {
   RequestUrlResponse,
   SecretStorage,
 } from "obsidian";
-import { ensure, Failure, hasControl, isRecord, uuid, validId } from "../core";
+import {
+  ensure,
+  Failure,
+  TransmissionFailure,
+  UserStop,
+  hasControl,
+  isRecord,
+  uuid,
+  validId,
+} from "../core";
 
-export type Request = (
-  p: RequestUrlParam,
-) => Promise<
-  Pick<RequestUrlResponse, "arrayBuffer" | "status"> & { json: unknown }
+export type Request = (p: RequestUrlParam) => Promise<
+  Pick<RequestUrlResponse, "arrayBuffer" | "status" | "headers"> & {
+    json: unknown;
+  }
 >;
 type Params = Record<string, string>;
+function checkAuthQuery(url: URL, verification = false) {
+  const allowed = (key: string) => {
+    if (
+      /^(?:(?:client|app)_?secret|secret|refresh_?token|code|device_?code|user_?code|client_?id|app_?key)$/i.test(
+        key,
+      )
+    )
+      return false;
+    return !verification || !/^access_?token$/i.test(key);
+  };
+  url.searchParams.forEach((_, key) =>
+    ensure(allowed(key), "授权参数只能通过表单发送。"),
+  );
+  if (verification) ensure(!url.hash, "授权地址包含意外参数，请重新连接。");
+  return url;
+}
 export function trusted(link: unknown) {
   ensure(typeof link === "string", "百度没有返回链接。");
   let url: URL;
@@ -88,10 +113,12 @@ export class ReadSlots {
 }
 export class ReadTimeout extends ReadFailure {
   constructor() {
-    super("读取网盘超时，已停止本轮同步。请检查网络，保持前台等待下次检查。");
+    super("读取网盘超时，本轮未完成。请检查网络连接。");
   }
 }
 export class Http {
+  // Only a fresh directory response can authorize time-based maintenance.
+  listedAt?: number;
   constructor(
     private send: Request,
     readonly guard: () => void,
@@ -100,9 +127,16 @@ export class Http {
     private beforeRequest?: () => void,
   ) {}
   // Only direct file downloads and explicitly identified queries may detach.
-  // OAuth can rotate credentials even on GET. Never detach a write.
-  async download(url: URL) {
-    const result = await this.raw(url, undefined, undefined, true);
+  // Never detach a write or an OAuth exchange that may rotate credentials.
+  async download(url: URL, range?: string) {
+    const result = await this.raw(
+      trusted(url.href),
+      undefined,
+      undefined,
+      true,
+      false,
+      range,
+    );
     this.guard();
     return result;
   }
@@ -111,6 +145,8 @@ export class Http {
     body?: string | ArrayBuffer,
     contentType?: string,
     readOnly = false,
+    freshList = false,
+    range?: string,
   ) {
     this.guard();
     // A network policy gates dispatch, not storing a rotated OAuth token
@@ -122,7 +158,11 @@ export class Http {
         this.send({
           url: url.href,
           method: body === undefined ? "GET" : "POST",
-          headers: { "User-Agent": "pan.baidu.com" },
+          headers: {
+            "User-Agent": "pan.baidu.com",
+            ...(range ? { Range: range, "Accept-Encoding": "identity" } : {}),
+            ...(freshList ? { "Cache-Control": "no-cache, no-store" } : {}),
+          },
           body,
           contentType,
           throw: false,
@@ -135,15 +175,21 @@ export class Http {
         ? this.waitForRead(request)
         : request);
     } catch (error) {
-      if (error instanceof ReadTimeout || error instanceof ReadsBusy)
+      if (
+        error instanceof ReadTimeout ||
+        error instanceof ReadsBusy ||
+        error instanceof UserStop
+      )
         throw error;
       if (readOnly && body === undefined)
         throw new ReadFailure("网络请求未完成，读取网盘失败。请检查网络连接。");
-      throw new Failure(
+      throw new TransmissionFailure(
         "网络请求未完成。请检查连接；如已上传，请重新查看同步差异核对结果。",
       );
     }
     if (res.status === 429) throw new ApiError(429);
+    if (!readOnly && [408, 502, 503, 504].includes(res.status))
+      throw new ApiError(res.status);
     // Preserve rate limits received during a foreground transition. Never
     // apply any successful response until the normal guard has passed.
     if (!readOnly || body !== undefined) this.guard();
@@ -164,14 +210,23 @@ export class Http {
     const url = trusted(base);
     for (const [key, val] of Object.entries(params))
       url.searchParams.set(key, val);
-    const query =
+    checkAuthQuery(url, url.origin === "https://openapi.baidu.com");
+    // A previous page may predate a concurrent commit. Give every mutable
+    // listing a distinct request URI, never a signed link, write or OAuth call.
+    const listing =
+      body === undefined &&
       url.origin === "https://pan.baidu.com" &&
-      ((url.pathname === "/rest/2.0/xpan/nas" && params.method === "uinfo") ||
-        (url.pathname === "/api/quota" && body === undefined) ||
-        (url.pathname === "/rest/2.0/xpan/file" && params.method === "list") ||
-        (url.pathname === "/rest/2.0/xpan/multimedia" &&
-          params.method === "filemetas"));
-    const response = await this.raw(url, body, contentType, query);
+      url.pathname === "/rest/2.0/xpan/file" &&
+      params.method === "list";
+    if (listing) url.searchParams.set("_", uuid());
+    const query =
+      listing ||
+      (url.origin === "https://pan.baidu.com" &&
+        ((url.pathname === "/rest/2.0/xpan/nas" && params.method === "uinfo") ||
+          (url.pathname === "/api/quota" && body === undefined) ||
+          (url.pathname === "/rest/2.0/xpan/multimedia" &&
+            params.method === "filemetas")));
+    const response = await this.raw(url, body, contentType, query, listing);
     let data: unknown;
     try {
       data = response.json;
@@ -212,6 +267,16 @@ export class Http {
     }
     if (response.status < 200 || response.status >= 300)
       throw new ApiError(response.status);
+    if (listing) {
+      const stamp = Object.entries(response.headers ?? {}).find(
+        ([k]) => k.toLowerCase() === "date",
+      )?.[1];
+      const time = stamp && Date.parse(stamp);
+      this.listedAt =
+        typeof time === "number" && Number.isSafeInteger(time) && time > 0
+          ? time
+          : undefined;
+    }
     if (query && body === undefined) this.guard();
     return data;
   }
@@ -270,6 +335,14 @@ function tokens(data: Record<string, unknown>) {
   };
 }
 export class Account {
+  private authorize(endpoint: "device/code" | "token", params: Params) {
+    return this.http.call(
+      oauth + endpoint,
+      {},
+      new URLSearchParams(params).toString(),
+      "application/x-www-form-urlencoded",
+    );
+  }
   private readonly slot: string;
   constructor(
     private storage: Pick<SecretStorage, "getSecret" | "setSecret">,
@@ -304,7 +377,7 @@ export class Account {
   }
   async begin(c: Config) {
     config(c);
-    const d = await this.http.call(oauth + "device/code", {
+    const d = await this.authorize("device/code", {
       client_id: c.key,
       response_type: "device_code",
       scope: "basic,netdisk",
@@ -317,18 +390,22 @@ export class Account {
     return {
       code: d.device_code,
       user: d.user_code,
-      url: trusted(d.verification_url).href,
+      url: checkAuthQuery(trusted(d.verification_url), true).href,
       until: Date.now() + 1000 * d.expires_in,
       wait: 1000 * (validDuration(d.interval) ? d.interval : 5),
       next: 0,
     };
   }
-  async finish(c: Config, p: Awaited<ReturnType<Account["begin"]>>) {
+  async finish(
+    c: Config,
+    p: Awaited<ReturnType<Account["begin"]>>,
+    renew?: string,
+  ) {
     config(c);
     ensure(Date.now() < p.until, "授权码过期，请重新连接。");
     ensure(Date.now() >= p.next, "请稍后再检查授权。");
     p.next = Date.now() + p.wait;
-    const data = await this.http.call(oauth + "token", {
+    const data = await this.authorize("token", {
       grant_type: "device_token",
       code: p.code,
       client_id: c.key,
@@ -336,7 +413,18 @@ export class Account {
     });
     const t = tokens(data);
     const owner = await this.user(t.access);
-    const session = { ...c, ...t, owner: owner.id, id: uuid() };
+    const previous = this.load();
+    if (renew)
+      ensure(
+        previous &&
+          previous.id === renew &&
+          c.key === previous.key &&
+          previous.root === c.root &&
+          owner.id === previous.owner,
+        "当前应用、根目录或百度账号与原绑定不一致，原凭证已保留。",
+      );
+    else ensure(!previous, "已有授权记录，请核对设备。");
+    const session = { ...c, ...t, owner: owner.id, id: renew ?? uuid() };
     this.store(JSON.stringify(session));
     return owner.name;
   }
@@ -357,11 +445,6 @@ export class Account {
       name: nonempty(u.netdisk_name) ? u.netdisk_name : "百度网盘账号",
     };
   }
-  async connectReadOnly(device: string) {
-    const s = this.load();
-    if (!s || s.id !== device || Date.now() + 120000 >= s.expires) return;
-    return this.verified(s);
-  }
   async connect(expectedDevice?: string) {
     const s = this.load();
     ensure(s, "请先连接百度网盘。");
@@ -370,7 +453,7 @@ export class Account {
       "授权与原绑定设备不符，请核对本地库和账号。",
     );
     if (Date.now() + 120000 >= s.expires) {
-      const data = await this.http.call(oauth + "token", {
+      const data = await this.authorize("token", {
         grant_type: "refresh_token",
         refresh_token: s.refresh,
         client_id: s.key,

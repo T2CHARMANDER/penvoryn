@@ -1,131 +1,13 @@
 import type { Vault } from "obsidian";
 import { MAX, ensure, digest, utf8, type Report } from "../core";
 import {
-  archiveFileMax,
-  archiveCountMax,
-  archivePath,
   archiveSelection,
   archiveSummary,
-  ARCHIVE_BUDGET,
   restoreArchive,
   type ArchiveStore,
-  type ArchiveSource,
 } from "../archive";
-import { inventory } from "./vault-preview";
+
 import { desktopStream } from "./desktop-stream";
-
-export function archivePreview(vault: Vault, desktop = false) {
-  const limit = ARCHIVE_BUDGET;
-  const configDir = vault.configDir;
-  const select = () => {
-    const all = vault.getFiles();
-    const { accepted, summary } = inventory({
-      configDir,
-      getFiles: () => all,
-    });
-    return {
-      accepted,
-      review: summary.review,
-      excluded: all.length - accepted.length - summary.review,
-      bytes: summary.bytes,
-    };
-  };
-  const initial = select(),
-    count = initial.accepted.length;
-  const snapshot = new Map(
-    initial.accepted.map((f) => [
-      f.path,
-      { file: f, size: f.stat.size, time: f.stat.mtime },
-    ]),
-  );
-  const oversized = initial.accepted.filter(
-    (f) => f.stat.size > archiveFileMax,
-  );
-  const stream = oversized.length ? desktopStream(vault, desktop) : undefined;
-  const omitted = stream ? 0 : oversized.length;
-  const details = (stream ? [] : oversized)
-    .slice(0, 100)
-    .map((f) => ({ path: f.path, bytes: f.stat.size }));
-  const sensitive = initial.accepted.filter((f) => !archivePath(f.path)).length;
-  const blocked =
-    initial.review || sensitive
-      ? initial.review +
-        sensitive +
-        " 项路径不兼容、存在冲突或受保护，本次未上传。"
-      : count > archiveCountMax || initial.bytes > limit
-        ? "存档清单或文件大小超出可安全表示的范围。"
-        : "";
-  const message =
-    blocked ||
-    (omitted
-      ? omitted +
-        " 项超过 100 MiB，当前环境不支持大文件分块。为防止漏存，本次未上传。" +
-        (omitted > details.length ? "仅显示前 100 项。" : "")
-      : "");
-  const stale = "预检后文件或范围已变化，请重新预检。";
-  const source: ArchiveSource = () => {
-    ensure(!message && count > 0, message || "没有可存档的文件。");
-    ensure(configDir === vault.configDir, stale);
-    const check = select();
-    ensure(!check.review && check.accepted.length === count, stale);
-    return check.accepted.map((file) => {
-      const path = file.path,
-        stamp = snapshot.get(path);
-      ensure(
-        stamp &&
-          stamp.file === file &&
-          file.stat.size === stamp.size &&
-          file.stat.mtime === stamp.time,
-        stale,
-      );
-
-      const valid = () =>
-        ensure(
-          vault.configDir === configDir &&
-            stamp.file === file &&
-            file.path === path &&
-            file.stat.size === stamp.size &&
-            file.stat.mtime === stamp.time,
-          stale,
-        );
-      valid();
-      return {
-        path,
-        size: stamp.size,
-        chunks:
-          stream && stamp.size > archiveFileMax
-            ? () =>
-                stream.read(path, stamp.size, stamp.time, () => {
-                  valid();
-                  ensure(vault.getFileByPath(path) === file, stale);
-                })
-            : undefined,
-        read: async () => {
-          valid();
-          ensure(stamp.size <= archiveFileMax, "大文件必须分块读取。");
-          ensure(vault.getFileByPath(path) === file, stale);
-          const data = await vault.readBinary(file);
-          valid();
-          ensure(
-            data.byteLength === stamp.size &&
-              vault.getFileByPath(path) === file,
-            stale,
-          );
-          return data;
-        },
-      };
-    });
-  };
-  return {
-    excluded: initial.excluded,
-    limit,
-    details,
-    count,
-    bytes: initial.bytes,
-    blocked: message,
-    source,
-  };
-}
 
 const recoveryPrefix = ".qingzhu-recovered-v1-";
 export async function recoveryDirectory(

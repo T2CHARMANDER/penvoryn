@@ -1,4 +1,16 @@
 export class Failure extends Error {}
+// Never conflate a confirmed directory miss with errors reading a listed object.
+export class MissingObject extends Failure {
+  constructor(readonly id: string) {
+    super("缺少云端对象，请重新核对。");
+  }
+}
+export class TransmissionFailure extends Failure {}
+export class UserStop extends Failure {
+  constructor() {
+    super("已停止本次操作。已完成的项目保留，未完成的手动任务不会自动继续。");
+  }
+}
 export function ensure(
   test: unknown,
   msg = "数据格式不正确，操作已停止。",

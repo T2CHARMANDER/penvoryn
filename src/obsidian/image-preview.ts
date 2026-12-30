@@ -1,7 +1,9 @@
 import { arrayBufferToBase64, FileView, type App } from "obsidian";
 import { digest, MAX } from "../core";
 import { exclusions } from "./vault-preview";
-import { loadBinding, type Binding, type Row } from "../sync";
+import { Settings, type LocalState } from "../state";
+import type { Row } from "../transfer";
+import { readLedger, type Ledger } from "../ledger";
 
 const types = new Map([
   ["svg", "image/svg+xml"],
@@ -59,53 +61,62 @@ function localSource(src: string, resource: string) {
   );
 }
 
-// A staged replacement can leave the original leaf empty. Never create a
-// leaf, navigate a populated one, or make a display failure fail a transfer.
-export function keepImageTab(
+// A rename of the currently visible file can pop the previous note on
+// mobile. Reserve only the same leaf immediately before a staged exchange.
+// Never create a tab, refocus the UI or follow a user to another file.
+export async function keepImageTab(
   app: App,
-  target: (path: string) => string | null | undefined,
+  path: string,
+  original: string,
+  expected: string,
+  stopped: () => boolean,
 ) {
   try {
-    const ws = app.workspace;
-    const leaf = ws.getMostRecentLeaf?.();
+    if (!types.has(path.split(".").pop()!.toLowerCase())) return;
+    const ws = app.workspace,
+      leaf = ws.getMostRecentLeaf?.(),
+      before = app.vault.getFileByPath(path);
     if (
       !leaf ||
+      !before ||
       activeDocument.hidden ||
+      stopped() ||
       leaf.view.getViewType() !== "image" ||
-      !("file" in leaf.view)
+      (leaf.view as FileView).file !== before ||
+      ws.getActiveFile?.() !== before
     )
       return;
-    const before = (leaf.view as FileView).file;
-    const path = before?.path;
-    if (
-      !path ||
-      !types.has(path.split(".").pop()!.toLowerCase()) ||
-      app.vault.getFileByPath(path) !== before
-    )
-      return;
-    const hash = target(path);
-    if (!hash) return;
-    return async (stopped: () => boolean) => {
+    const state = leaf.getViewState();
+    await leaf.setViewState({
+      type: "empty",
+      active: false,
+      pinned: state.pinned,
+    });
+    const reserved = leaf.view;
+    if (reserved.getViewType() !== "empty") return;
+    return async () => {
       try {
         const available = () =>
           !stopped() &&
           !activeDocument.hidden &&
           ws.getMostRecentLeaf() === leaf &&
-          leaf.view.getViewType() === "empty";
+          leaf.view === reserved &&
+          reserved.getViewType() === "empty";
         const file = app.vault.getFileByPath(path);
-        if (!file || file === before || file.stat.size > MAX || !available())
-          return;
-        const data = await app.vault.readBinary(file);
+        if (!file || !available()) return;
+        if (file.stat.size <= MAX) {
+          const data = await app.vault.readBinary(file);
+          const hash = await digest(data);
+          if (hash !== expected && hash !== original) return;
+        }
         if (
-          data.byteLength <= MAX &&
-          (await digest(data)) === hash &&
           available() &&
           file.path === path &&
           app.vault.getFileByPath(path) === file
         )
           await leaf.openFile(file, { active: false });
       } catch {
-        // The image can still be opened from the file explorer.
+        // View restoration is best effort and independent from transfer receipts.
       }
     };
   } catch {
@@ -126,7 +137,6 @@ export class ImagePreview {
       id: string;
       path: string;
       valid: boolean;
-      conflict: boolean;
     }
   >();
 
@@ -141,31 +151,6 @@ export class ImagePreview {
       (!path || this.checking === path || this.checking === old)
     )
       this.generation++;
-  }
-
-  status(app: App, id: string) {
-    try {
-      const current = active(app);
-      if (!current) return "";
-      const { img, path } = current;
-      const item = this.rendered.get(img);
-      if (
-        !item?.valid ||
-        this.last !== item ||
-        item.id !== id ||
-        item.path !== path ||
-        item.src !== img.src
-      )
-        return "";
-      if (!img.complete) return "当前图片正在刷新预览";
-      if (img.naturalWidth && item.conflict)
-        return "当前图片显示本机版本，冲突待处理";
-      return img.naturalWidth
-        ? "当前图片已从本机校验并加载"
-        : "本机图片预览未能加载，请重新打开图片。";
-    } catch {
-      return "";
-    }
   }
 
   cancel() {
@@ -184,7 +169,12 @@ export class ImagePreview {
     }, 350);
   }
 
-  async refresh(app: App, state?: Binding, rows?: readonly Row[]) {
+  async refresh(
+    app: App,
+    state?: LocalState,
+    rows?: readonly Row[],
+    ledger?: Ledger,
+  ) {
     const generation = ++this.generation;
     this.checking = undefined;
     try {
@@ -192,21 +182,17 @@ export class ImagePreview {
       const current = active(app);
       if (!current) return;
       const { file, img, path, mime } = current;
-      const s = state ?? loadBinding(app);
-      if (!s?.ready || !s.attachments || exclusions(s.exclude).matches(path))
+      const s = state ?? new Settings(app).value;
+      if (!s?.ready || !s.receiveFiles || exclusions(s.exclude).matches(path))
         return;
       const row = rows?.find((r) => r.path === path);
-      const conflict = row?.kind === "冲突";
+      const conflict = row?.kind === "conflict";
       // A pending conflict leaves the sync base unchanged. Verify against
       // the freshly scanned local bytes, never change the baseline here.
-      const id = s.base.find(([p]) => p === path)?.[1];
-      const change = conflict
-        ? { hash: row.local, size: file.stat.size }
-        : id
-          ? s.cache
-              .find(([key]) => key === id)?.[1]
-              ?.changes.find((c) => c.path === path)
-          : undefined;
+      const hash = conflict
+        ? row.input?.hash
+        : (ledger ?? (await readLedger(app.vault, s))).base.get(path)?.hash;
+      const change = hash ? { hash, size: file.stat.size } : undefined;
       const src = img.src;
       const previous = this.rendered.get(img);
       if (!change?.hash || change.size !== file.stat.size) {
@@ -222,8 +208,7 @@ export class ImagePreview {
         if (
           previous.valid &&
           this.last === previous &&
-          previous.hash === change.hash &&
-          previous.conflict === conflict
+          previous.hash === change.hash
         )
           return;
         previous.valid = false;
@@ -231,7 +216,7 @@ export class ImagePreview {
       this.checking = path;
       const data = await app.vault.readBinary(file);
       if (
-        data.byteLength !== change.size ||
+        (change.size !== 0 && data.byteLength !== change.size) ||
         data.byteLength > MAX ||
         (await digest(data)) !== change.hash
       )
@@ -259,7 +244,6 @@ export class ImagePreview {
         id: s.id,
         path,
         valid: true,
-        conflict,
       };
       this.last = item;
       this.rendered.set(img, item);

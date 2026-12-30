@@ -5,7 +5,7 @@ if (!process.versions.electron) {
   const code = buildSync({
     stdin: {
       contents:
-        'export * from "./src/obsidian/vault-preview";export * from "./src/core";export * from "./src/baidu/auth";export * from "./src/baidu/drive";export * from "./src/archive";export * from "./src/sync";export * from "./src/history";export * as residue from "./src/residue"',
+        'export * from "./src/obsidian/vault-preview";export * from "./src/core";export * from "./src/baidu/auth";export * from "./src/baidu/drive";export * from "./src/archive";export * from "./src/history";export {nameOf as vaultName} from "./src/state";export * from "./src/local"',
       resolveDir: require("node:path").resolve(__dirname, ".."),
     },
     format: "cjs",
@@ -18,28 +18,6 @@ if (!process.versions.electron) {
   Object.assign(exports, bundle.exports);
 }
 
-exports.privateId = "qingzhu-netdisk-private-7c41d8";
-exports.packaged = function packaged(version) {
-  const patch = version.startsWith("0.8.")
-    ? Number(version.split(".")[2])
-    : Infinity;
-  const id = patch < 39 ? exports.privateId : require("../manifest.json").id;
-  const prefix = patch < 38 ? "Qingzhu-Android-Upgrade-" : "Penvoryn-Upgrade-";
-  const read = (name) =>
-    require("node:child_process").execFileSync(
-      "tar",
-      [
-        "-xOf",
-        "dist/" + prefix + version + ".zip",
-        ".obsidian/plugins/" + id + "/" + name,
-      ],
-      { windowsHide: true, encoding: "utf8" },
-    );
-  const manifest = JSON.parse(read("manifest.json"));
-  assert.equal(manifest.version, version);
-  assert.equal(manifest.id, id);
-  return { manifest, code: read("main.js") };
-};
 exports.vault = function vault(files = {}) {
   const entries = new Map(),
     dirs = new Set();
@@ -128,6 +106,7 @@ exports.fake = function fake() {
     uploads = [];
   let count = 1;
   const md5 = (b) => createHash("md5").update(Buffer.from(b)).digest("hex");
+  const time = () => api.now ?? Date.now() + (api.offset ?? 0);
   function add(path, data) {
     assert(!nodes.has(path));
     const row = {
@@ -136,13 +115,21 @@ exports.fake = function fake() {
       fs_id: count++,
       isdir: data ? 0 : 1,
       size: data?.byteLength ?? 0,
+      server_mtime:
+        data && path.includes("/journal/")
+          ? Math.floor(time() / 1000)
+          : undefined,
       data,
     };
     nodes.set(path, row);
     return row;
   }
   add(root);
-  const ok = (json) => ({ json, status: 200 });
+  const ok = (json) => ({
+    json,
+    status: 200,
+    headers: { date: new Date(time()).toUTCString() },
+  });
   const api = {
     nodes,
     uploads,
@@ -160,7 +147,12 @@ exports.fake = function fake() {
             : {};
       assert.equal(req.throw, false);
       assert.equal(req.headers["User-Agent"], "pan.baidu.com");
-      if (u.pathname.endsWith("/device/code"))
+      if (u.pathname.endsWith("/device/code")) {
+        assert.equal(req.method, "POST");
+        assert.equal(u.search, "");
+        assert.equal(f.response_type, "device_code");
+        assert.equal(f.scope, "basic,netdisk");
+        assert(!f.client_secret);
         return ok({
           device_code: "device",
           user_code: "ABCD",
@@ -168,9 +160,12 @@ exports.fake = function fake() {
           verification_url: "https://openapi.baidu.com/device",
           expires_in: 300,
         });
+      }
       if (u.pathname.endsWith("/token")) {
-        assert.equal(q.client_secret, "fake-secret");
-        assert(q.code === "device" || q.refresh_token === "refresh");
+        assert.equal(req.method, "POST");
+        assert.equal(u.search, "");
+        assert.equal(f.client_secret, "fake-secret");
+        assert(f.code === "device" || f.refresh_token === "refresh");
         return ok({
           access_token: "fake-access",
           refresh_token: "refresh",
@@ -186,8 +181,23 @@ exports.fake = function fake() {
         assert.equal(q.checkexpire, "1");
         return ok({ ...api.quota });
       }
-      if (u.pathname === "/download")
-        return { status: 200, arrayBuffer: nodes.get(q.path).data };
+      if (u.pathname === "/download") {
+        const data = nodes.get(q.path).data;
+        if (req.headers.Range) {
+          const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.Range);
+          assert(m);
+          const [start, end] = m.slice(1).map(Number);
+          return {
+            status: 206,
+            headers: {
+              "content-range":
+                "bytes " + start + "-" + end + "/" + data.byteLength,
+            },
+            arrayBuffer: data.slice(start, end + 1),
+          };
+        }
+        return { status: 200, arrayBuffer: data };
+      }
       if (q.method === "uinfo") return ok({ uk: 11, netdisk_name: "test" });
       if (q.method === "list") {
         if (!nodes.has(q.dir)) return ok({ errno: -9 });
@@ -195,7 +205,17 @@ exports.fake = function fake() {
           errno: 0,
           list: [...nodes.values()]
             .filter((n) => n.path.slice(0, n.path.lastIndexOf("/")) === q.dir)
-            .slice(+q.start, +q.start + +q.limit),
+            .slice(+q.start, +q.start + +q.limit)
+            .map((row) =>
+              row.data
+                ? {
+                    ...row,
+                    md5: api.missingHint
+                      ? undefined
+                      : "attribute:" + md5(row.data) + "@",
+                  }
+                : row,
+            ),
         });
       }
       if (q.method === "filemetas") {
@@ -230,26 +250,23 @@ exports.fake = function fake() {
         assert.equal(f.async, "0");
         const paths = JSON.parse(f.filelist);
         assert.equal(paths.length, 1);
-        const p = paths[0];
-        assert.equal(nodes.get(p)?.isdir, 0);
-        if (api.allowArchive === true && p.startsWith(root + "/archives-v1/"))
-          assert.match(
-            p.slice((root + "/archives-v1/").length),
-            /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\/(?:roots\/[a-f0-9]{64}\.json|blocks\/([a-f0-9]{2})\/\1[a-f0-9]{62}\.bin)$/,
-          );
-        else assert(p.startsWith(root + "/vaults/") && p.includes("/files/"));
-        nodes.delete(p);
-        return ok({ errno: 0, info: [{ errno: 0, path: p }] });
+        const [path] = paths;
+        assert(path.startsWith(root + "/unified-vaults-v2/"));
+        assert.match(
+          path.slice(root.length),
+          /^\/unified-vaults-v2\/[0-9a-f-]{36}\/(?:objects\/([a-f0-9]{2})\/\1[a-f0-9]{62}\.bin|pages\/[a-f0-9]{64}\.json)$/,
+        );
+        assert(nodes.get(path)?.data);
+        assert(nodes.delete(path));
+        return ok({ errno: 0, info: [{ path, errno: 0 }] });
       }
       assert(["precreate", "create"].includes(q.method));
       assert(
-        f.path.startsWith(root + "/vaults/") ||
-          f.path === root + "/vaults" ||
-          (api.allowArchive === true &&
-            (f.path.startsWith(root + "/archives-v1/") ||
-              f.path === root + "/archives-v1")),
+        f.path === root + "/unified-vaults-v2" ||
+          f.path.startsWith(root + "/unified-vaults-v2/"),
       );
-      const replace = f.rtype === "3";
+      assert.equal(f.rtype, "0");
+      const replace = false;
       if (replace) {
         assert.match(f.path, /\/system\/v1\/display-name\.json$/);
         assert.equal(f.isdir, "0");

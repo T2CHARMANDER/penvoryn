@@ -2,8 +2,11 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { setTimeout as wait } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
-const input = new URL("../.runtime/soak0817-2h.jsonl", import.meta.url);
-const output = new URL("../.runtime/soak0817-2h-summary.json", import.meta.url);
+const input = new URL("../.runtime/verify090/soak-2h.jsonl", import.meta.url);
+const output = new URL(
+  "../.runtime/verify090/soak-2h-summary.json",
+  import.meta.url,
+);
 
 export function summarize(raw, now = Date.now()) {
   const rows = raw

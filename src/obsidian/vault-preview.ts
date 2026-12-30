@@ -11,6 +11,12 @@ function configKey(dir: string) {
   return config;
 }
 
+export function inConfigDir(path: string, dir: string) {
+  const config = configKey(dir),
+    folded = key(path);
+  return folded === config || folded.startsWith(config + "/");
+}
+
 // A preview is valid only for the configuration scope it was made in.
 export function pinConfig(vault: { configDir: string }): () => void {
   const configDir = vault.configDir;
@@ -40,7 +46,7 @@ function excludedPath(path: string, parts: string[]) {
 
 // Remote object names have no local config directory. The local inventory
 // additionally applies the actual vault's config path and collision checks.
-export function isSyncPath(path: string) {
+export function isSyncPath(path: unknown): path is string {
   if (typeof path !== "string" || path.length > 1024) return false;
   const parts = path.split("/");
   return !excludedPath(path, parts) && parts.every(portablePart);
@@ -48,7 +54,7 @@ export function isSyncPath(path: string) {
 
 // Compare path segments using inventory's collision key; never rewrite file names.
 export function exclusions(raw: string) {
-  const lines = new Map<string, number>();
+  const paths = new Set<string>();
   for (const [i, line] of raw.split(/\r\n?|\n/).entries()) {
     if (!line.trim()) continue;
     const path = line.trim().replace(/\\/g, "/").replace(/\/+$/, "");
@@ -58,25 +64,22 @@ export function exclusions(raw: string) {
         (i + 1) +
         " 行无效。请在同步设置填写库内相对路径，不支持通配符或上级目录。",
     );
-    const folded = key(path);
-    if (!lines.has(folded)) lines.set(folded, i + 1);
+    paths.add(key(path));
   }
-  const unmatched = new Set(lines.values());
+  const matches = (path: string) => {
+    if (!paths.size) return false;
+    let prefix = "";
+    for (const part of key(path).split("/")) {
+      prefix += prefix ? "/" + part : part;
+      if (paths.has(prefix)) return true;
+    }
+    return false;
+  };
   return {
-    unmatched,
-    matches(path: string) {
-      if (!lines.size) return false;
-      let prefix = "",
-        found = false;
-      for (const part of key(path).split("/")) {
-        prefix += prefix ? "/" + part : part;
-        const line = lines.get(prefix);
-        if (line !== undefined) {
-          unmatched.delete(line);
-          found = true;
-        }
-      }
-      return found;
+    matches,
+    // Two prefix sets are equivalent when each covers every root of the other.
+    coveredBy(other: { matches: (path: string) => boolean }) {
+      return [...paths].every((path) => other.matches(path));
     },
   };
 }
@@ -85,13 +88,30 @@ export function exclusions(raw: string) {
 export function inventory<
   T extends { path: string; stat: { size: number } },
 >(vault: { configDir: string; getFiles(): T[] }) {
+  const config = configKey(vault.configDir);
+  return checkNames(vault.getFiles(), config);
+}
+
+// Remote manifests have no device-specific configuration scope. Apply actual
+// vault settings at the device boundary before any local write, not a guess.
+export function remoteNames<T extends { path: string; stat: { size: number } }>(
+  files: T[],
+) {
+  return checkNames(files, undefined);
+}
+function checkNames<T extends { path: string; stat: { size: number } }>(
+  files: T[],
+  config: string | undefined,
+) {
+  const inConfig = (folded: string) =>
+    config !== undefined &&
+    (folded === config || folded.startsWith(config + "/"));
   const accepted: T[] = [];
   const summary = { bytes: 0, excluded: 0, review: 0 };
-  const config = configKey(vault.configDir);
   const seen = new Map<string, string>();
   const ambiguous = new Set<string>();
   const entries: { file: T; size: number; parts: string[] }[] = [];
-  for (const file of vault.getFiles()) {
+  for (const file of files) {
     const path = file.path;
     const parts = path.split("/");
     if (
@@ -108,11 +128,7 @@ export function inventory<
       continue;
     }
     const folded = key(path);
-    if (
-      excludedPath(path, parts) ||
-      folded === config ||
-      folded.startsWith(config + "/")
-    ) {
+    if (excludedPath(path, parts) || inConfig(folded)) {
       summary.excluded++;
       continue;
     }
@@ -150,5 +166,5 @@ export function inventory<
     accepted.push(entry.file);
   }
   if (!Number.isSafeInteger(summary.bytes)) throw Error("invalid total");
-  return { summary, accepted };
+  return { summary, accepted, isConfig: (path: string) => inConfig(key(path)) };
 }
