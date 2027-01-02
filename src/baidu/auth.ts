@@ -91,6 +91,9 @@ export class ApiError extends Failure {
 export class AuthorizationFailure extends Failure {}
 export class ReadFailure extends Failure {}
 export class ReadResponseError extends ReadFailure {}
+// A missing direct link may be refreshed once by Drive. A second miss
+// must not retry the whole job or imply that a remote file was deleted.
+export class UnavailableLink extends Failure {}
 export class ReadsBusy extends ReadFailure {
   constructor() {
     super(
@@ -134,10 +137,18 @@ export class Http {
       undefined,
       undefined,
       true,
-      false,
+      true,
       range,
     );
     this.guard();
+    if (result.status === 404)
+      throw new UnavailableLink(
+        "网盘下载链接无法读取，状态码 404。请稍后重新核验。",
+      );
+    if (result.status >= 500 && result.status < 600)
+      throw new ReadResponseError(
+        "网盘读取暂时失败，状态码 " + result.status + "。",
+      );
     return result;
   }
   private async raw(
@@ -145,7 +156,7 @@ export class Http {
     body?: string | ArrayBuffer,
     contentType?: string,
     readOnly = false,
-    freshList = false,
+    noCache = false,
     range?: string,
   ) {
     this.guard();
@@ -161,7 +172,7 @@ export class Http {
           headers: {
             "User-Agent": "pan.baidu.com",
             ...(range ? { Range: range, "Accept-Encoding": "identity" } : {}),
-            ...(freshList ? { "Cache-Control": "no-cache, no-store" } : {}),
+            ...(noCache ? { "Cache-Control": "no-cache, no-store" } : {}),
           },
           body,
           contentType,
@@ -226,7 +237,13 @@ export class Http {
           (url.pathname === "/api/quota" && body === undefined) ||
           (url.pathname === "/rest/2.0/xpan/multimedia" &&
             params.method === "filemetas")));
-    const response = await this.raw(url, body, contentType, query, listing);
+    const response = await this.raw(
+      url,
+      body,
+      contentType,
+      query,
+      listing || (query && params.method === "filemetas"),
+    );
     let data: unknown;
     try {
       data = response.json;

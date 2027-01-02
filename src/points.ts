@@ -164,6 +164,12 @@ export async function point(
   };
   const bytes = encode(root),
     id = await digest(bytes);
+  await store.preflight?.(
+    "checkpoint",
+    id,
+    bytes.byteLength,
+    idx.managed ? successor(store.id, idx.tips[0]!, null) : undefined,
+  );
   await pointFiles(store, idx, { ...root, id });
   const second = await scanAgain();
   full(second);
@@ -729,10 +735,6 @@ export async function space(
     metadata,
     orphanCount,
     points: points.active.length,
-    blocked:
-      orphanCount > 256 ||
-      unfinished + (idx.managed ? 0 : extra) >
-        Math.max(1024 ** 3, available / 10),
     // A preview never deletes data, including on a managed remote.
     physical: false,
   };

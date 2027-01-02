@@ -16,11 +16,12 @@ import {
   type NetworkMode,
 } from "../mobile-network";
 import { type Account, type Config } from "../baidu/auth";
-import { type Drive, vaultOptions } from "../baidu/drive";
+import { type Drive, vaultNumber, vaultOptions } from "../baidu/drive";
 import { ensure, Failure, digest, UserStop } from "../core";
 import { readDraft, prepareDraft, recordDraft } from "../draft";
-import { preserve } from "../ledger";
+import { preserve, readLedger } from "../ledger";
 import { Controller, reason } from "../controller";
+import { approvalFor, resumable } from "../upload";
 import {
   type LocalState,
   type Rules,
@@ -38,7 +39,13 @@ import {
   type Plan,
   type Row,
 } from "../transfer";
-import { type Store, openIndex, publish, consistent } from "../protocol";
+import {
+  type Store,
+  openIndex,
+  publish,
+  consistent,
+  remoteName,
+} from "../protocol";
 import {
   pointFiles,
   checkpoints,
@@ -100,6 +107,8 @@ type Frame = {
 const timestamp = (time: number) =>
   time ? new Date(time).toLocaleString() : "尚无";
 const actionNames = { upload: "上传", download: "下载", sync: "同步" };
+const unlocked = (s: LocalState) =>
+  !s.pause && !s.inFlight && !s.pending && !s.retryJournal;
 const rowNames: Record<Row["kind"], string> = {
   upload: "上传",
   download: "下载",
@@ -139,13 +148,15 @@ function summary(a: Stats) {
   return movedSummary(a) + " · " + checkSummary(a);
 }
 
+export type CenterEntry = "directions" | { history: string };
+
 export class Center extends Modal {
   private frame?: Frame;
   private footer?: HTMLElement;
   private dismissPrompt?: () => void;
-  private finishWait?: () => void;
   private activity?: HTMLElement;
   private current?: HTMLElement;
+  private savedProgress?: HTMLElement;
   private stopped = false;
   private busy = false;
   private pending?: HTMLElement;
@@ -158,9 +169,32 @@ export class Center extends Modal {
   };
   private report = (s: string) => {
     this.guard();
-    if (this.pending && s && this.pending.textContent !== s)
-      this.pending.setText(s);
+    const text = this.c.running ? this.live(s) : s;
+    if (this.pending && text && this.pending.textContent !== text)
+      this.pending.setText(text);
   };
+  private live(status: string) {
+    const phase = this.c.phase;
+    return [
+      status,
+      phase !== status && phase,
+      this.workText(this.c.activeUpload),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }
+  private workText(w: LocalState["upload"]) {
+    const s = this.c.s;
+    if (!s || !w) return "";
+    return [
+      "本批 " + w.items + " 项",
+      "已核验 " + formatBytes(w.verified) + "（含复用）",
+      w.checking && "待核验 " + formatBytes(w.checking),
+      s.pending || s.retryJournal ? "提交待核实" : "尚未提交",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }
   private bodyObserver?: ResizeObserver;
   private revealField = () => {
     if (this.stopped) return;
@@ -184,9 +218,9 @@ export class Center extends Modal {
     app: App,
     private c: Controller,
     private release: () => void,
-    private initialPath?: string,
-    private choose = false,
-    private waiting = false,
+    private entry?: CenterEntry,
+    private observing = false,
+    private idle?: () => void,
   ) {
     super(app);
     this.containerEl.addClass("penvoryn-layer");
@@ -199,6 +233,47 @@ export class Center extends Modal {
       return false;
     });
   }
+  get canObserve() {
+    return (
+      !!this.current &&
+      !this.busy &&
+      !this.stopped &&
+      !this.observing &&
+      this.frame?.parent === null
+    );
+  }
+  observeUpload() {
+    ensure(this.canObserve);
+    this.observing = true;
+    this.liveHome();
+  }
+  private liveHome() {
+    this.page(
+      brand + " · 控制中心",
+      () => {
+        const s = this.c.s;
+        if (s && !s.old) {
+          this.modeSelector(s, true);
+          this.note(s.name);
+          this.automation(s, true);
+        }
+        this.activity = this.contentEl.createEl("p", {
+          text: this.live(this.c.running ? this.c.display() : "正在检查"),
+          attr: { role: "status" },
+        });
+        if (s && !s.old) {
+          this.activityDetails(s);
+          const rules = this.contentEl.createEl("details", {
+            cls: "penvoryn-metrics",
+          });
+          rules.createEl("summary", { text: "传输规则（只读）" });
+          rules.createEl("p", { text: this.scopeText(s) });
+        }
+        this.note("任务运行中，设置只读。关闭控制中心不会中断任务。");
+      },
+      "root",
+    );
+  }
   // The task was started outside this modal. Observe it, never own its reads.
   observeTask(busy: boolean, status: string) {
     if (this.stopped) return;
@@ -206,12 +281,16 @@ export class Center extends Modal {
       const line = this.currentLabel();
       if (this.current.textContent !== line) this.current.setText(line);
     }
-    if (!this.waiting) return;
+    if (!this.observing) return;
     if (!busy) {
-      this.waiting = false;
-      this.finishWait?.();
-    } else if (this.activity && this.activity.textContent !== status)
-      this.activity.setText(status);
+      this.observing = false;
+      this.activity = undefined;
+      this.frame = undefined;
+      void this.interactive();
+    } else if (this.activity) {
+      const text = this.live(status);
+      if (this.activity.textContent !== text) this.activity.setText(text);
+    }
   }
   async onOpen() {
     if (this.stopped) return;
@@ -231,33 +310,23 @@ export class Center extends Modal {
         this.contentEl.addEventListener("focusin", this.revealField);
       }
     }
-    if (this.waiting) {
-      this.page(
-        brand + " · 控制中心",
-        () => {
-          this.activity = this.contentEl.createEl("p", {
-            text: this.c.running ? this.c.display() : "正在检查",
-            attr: { role: "status" },
-          });
-          this.note("本轮结束后自动显示操作选项。关闭此页不影响当前任务。");
-        },
-        "root",
-      );
-      await new Promise<void>((done) => {
-        this.finishWait = done;
-      });
-      this.finishWait = undefined;
-      this.activity = undefined;
-      if (this.stopped) return;
-      // A completed progress screen is not a destination for Back.
-      this.frame = undefined;
+    if (this.observing) {
+      this.liveHome();
+      return;
     }
+    await this.interactive();
+  }
+  private async interactive() {
     try {
       await checkExclusive(this.app.vault);
       this.guard();
       this.account = this.c.account(this.guard);
-      if (this.initialPath) await this.fileMenu(this.initialPath);
-      else if (this.choose) this.oneWay();
+      // An opening request may wait for a running task. Once consumed it
+      // must not be replayed when the same dialog leaves observation again.
+      const entry = this.entry;
+      this.entry = undefined;
+      if (entry === "directions") this.oneWay();
+      else if (entry) await this.fileMenu(entry.history);
       else this.home();
     } catch (e) {
       if (!this.stopped) {
@@ -275,6 +344,7 @@ export class Center extends Modal {
     if (this.stopped) return;
     this.stopped = true;
     this.current = undefined;
+    this.savedProgress = undefined;
     this.dismissPrompt = undefined;
     this.frame = undefined;
     if (this.bodyObserver) {
@@ -289,8 +359,7 @@ export class Center extends Modal {
     this.cancelCopyFeedback?.();
     this.footer?.remove();
     this.footer = undefined;
-    if (this.waiting) this.finishWait?.();
-    else this.c.stopReads();
+    if (!this.observing) this.c.stopReads();
     this.contentEl.empty();
     if (!this.busy) this.release();
   }
@@ -298,6 +367,9 @@ export class Center extends Modal {
     if (this.busy || this.stopped) return;
     this.dismissPrompt?.();
     this.busy = true;
+    // Navigation restores the user's position, not the temporary progress
+    // view. Capture it before a control can change the scroll height.
+    if (this.frame) this.frame.top = this.contentEl.scrollTop;
 
     const controls = Array.from(
       this.modalEl.querySelectorAll<
@@ -308,9 +380,16 @@ export class Center extends Modal {
       >("button,input,select,textarea"),
     ).filter((control) => !control.disabled);
     for (const b of controls) b.disabled = true;
+    // Never leave an old checkpoint next to live verification counters.
+    const saved = this.savedProgress;
+    if (saved) saved.hidden = true;
     this.result?.empty();
-    const status = this.contentEl.createDiv({ cls: "penvoryn-summary" });
-    status.setAttribute("aria-live", "polite");
+    // Use the same top-of-page live region as the result. A long preview
+    // must never put actual progress below the old, disabled actions.
+    const status = (this.result ?? this.contentEl).createDiv({
+      cls: "penvoryn-summary",
+    });
+    this.contentEl.scrollTop = 0;
     this.pending = status.createEl("p", { text: "正在处理…" });
     const task = this.pending;
     status.createEl("button", { text: "停止并关闭" }).onclick = () => {
@@ -336,8 +415,14 @@ export class Center extends Modal {
       status.remove();
       this.pending = undefined;
       this.busy = false;
+      if (saved && saved === this.savedProgress) {
+        const work = this.c.s?.upload;
+        saved.hidden = !work;
+        if (work) saved.setText(this.workText(work));
+      }
       for (const b of controls) b.disabled = false;
       if (this.stopped) this.release();
+      else if (this.canObserve) this.idle?.();
     }
   }
   // Current hosts route the Android back gesture here. Only this modal owns
@@ -397,7 +482,7 @@ export class Center extends Modal {
   ) {
     const current = this.frame;
     if (current) {
-      current.top = this.contentEl.scrollTop;
+      if (!this.busy) current.top = this.contentEl.scrollTop;
       // Discard references to old input elements, including connection fields.
       current.dirty = undefined;
     }
@@ -415,6 +500,7 @@ export class Center extends Modal {
     this.guard();
     this.dismissPrompt?.();
     this.current = undefined;
+    this.savedProgress = undefined;
     this.cancelCopyFeedback?.();
     this.frame = frame;
     this.footer?.remove();
@@ -440,6 +526,7 @@ export class Center extends Modal {
     frame.draw();
     this.modalEl.toggleClass("penvoryn-with-footer", Boolean(this.footer));
     this.contentEl.scrollTop = frame.top;
+    if (this.canObserve) this.idle?.();
   }
 
   private note(text: string, warn = false) {
@@ -535,18 +622,27 @@ export class Center extends Modal {
           ? enabled
             ? "笔记图标仅显示状态。"
             : "点击笔记图标可手动同步。"
-          : enabled
-            ? "在前台打开库时检查，停止修改 60 秒后上传。"
-            : "手动选择上传或下载。",
+          : enabled && (!s.ready || s.review)
+            ? "尚未启动：请先核对本机范围。"
+            : enabled
+              ? "在前台打开库时检查，停止修改 60 秒后上传。"
+              : "手动选择上传或下载。",
       )
       .addToggle((t) => {
         t.toggleEl.setAttribute("aria-label", label);
         t.setValue(enabled)
           .setDisabled(locked)
           .onChange(async (value) => {
+            // Obsidian flips the control before invoking us. Only redraw
+            // with the new preference after its approval and save succeed.
+            t.setValue(enabled);
             if (!locked && value !== enabled && page === this.result)
               await this.run(async () => {
                 ensure(this.c.s === s && !this.c.running);
+                if (!sync && value && !s.ready) {
+                  await this.review(s, true);
+                  return;
+                }
                 const next = change(
                   s,
                   sync
@@ -556,8 +652,6 @@ export class Center extends Modal {
                 await this.c.save(next);
                 this.home();
               });
-            // Busy, stale or failed operations must not leave a misleading switch.
-            if (page === this.result && !this.stopped) t.setValue(enabled);
           });
       });
   }
@@ -582,7 +676,9 @@ export class Center extends Modal {
     box.createEl("summary", {
       text: last
         ? ["最近传输 " + timestamp(last.at), ...moved].join(" · ")
-        : "尚无传输记录",
+        : s.upload
+          ? "尚无已确认的传输"
+          : "尚无传输记录",
     });
     box.createEl("p", {
       text:
@@ -642,11 +738,6 @@ export class Center extends Modal {
           );
         if (s?.legacyNotice === "unknown")
           this.note("暂时无法比较旧资料，未向旧版库写入。", true);
-        if (s?.maintenance)
-          this.note(
-            "已到空间维护保护线，暂停新增。可在历史与恢复中重新检查空间。",
-            true,
-          );
         if (this.c.loadingError) {
           this.note(this.c.loadingError, true);
           if (
@@ -776,28 +867,30 @@ export class Center extends Modal {
           context.createEl("strong", { text: s.name });
           this.current = context.createSpan({ text: this.currentLabel() });
           this.automation(s, locked);
+          if (s.upload) this.savedProgress = this.note(this.workText(s.upload));
           this.activityDetails(s);
           if (this.c.lastIssue && this.c.lastIssue !== s.pause)
             this.note(this.c.lastIssue, true);
-          if (
-            s.manualResume &&
-            !s.inFlight &&
-            !s.pending &&
-            !s.pause &&
-            !s.retryJournal
-          ) {
+          const mayResume = resumable(s);
+          if (s.manualResume && (mayResume || unlocked(s))) {
             this.note(
               "上次手动" +
                 actionNames[s.manualResume] +
-                "未完成，自动执行暂缓。核对范围后可手动继续或结束上次任务。",
+                "未完成，自动执行暂缓。可手动继续或结束上次任务。",
               true,
             );
             if (s.ready)
               this.row(
                 "不重放上次任务",
-                "保留已成功的项目。按当前设置恢复自动检查，届时会处理现在的安全差异。",
+                "核验后保留已成功的项目。按当前设置恢复自动检查，届时会处理现在的安全差异。",
                 "结束上次任务",
-                () => {
+                async () => {
+                  ensure(this.c.s === s);
+                  if (s.pause || s.inFlight) {
+                    ensure(resumable(s));
+                    await this.c.recheck(this.guard);
+                    this.guard();
+                  }
                   this.c.releaseManual();
                   this.home("已结束上次任务。");
                 },
@@ -832,14 +925,42 @@ export class Center extends Modal {
                 });
               },
             );
-          if (s.pause || s.pending || s.inFlight) {
+          if (mayResume) {
             this.row(
-              "异常暂停",
+              "上次上传未完成",
+              (s.pause ? s.pause + " " : "") +
+                "先核实本机和云端，内容未变时沿用原确认。",
+              "继续上传",
+              async () => {
+                ensure(this.c.s === s && resumable(s));
+                if (s.pause || s.inFlight) {
+                  this.report("核对上次上传");
+                  await this.c.recheck(this.guard);
+                }
+                const { plan } = await this.c.inspect(
+                  "upload",
+                  this.report,
+                  this.guard,
+                );
+                const includeNew = approvalFor(plan);
+                if (includeNew === undefined)
+                  this.showPlan(plan, "资料或原选择需要重新确认。");
+                else await this.perform("upload", plan, includeNew);
+              },
+              true,
+            );
+          } else if (s.pause || s.pending || s.inFlight) {
+            this.row(
+              s.pause ? "异常暂停" : "上次任务待核验",
               s.pause || "上次任务未结束，先核验记录，不重放。",
               "重新核验",
               async () => {
                 await this.c.recheck(this.guard);
-                this.home("请核对最新差异后再继续。");
+                this.home(
+                  s.ready
+                    ? "已核验，将按当前规则运行。"
+                    : "请核对最新差异后再继续。",
+                );
               },
             );
           } else if (!s.ready || s.review) {
@@ -976,25 +1097,31 @@ export class Center extends Modal {
       const list = (await drive.remotes()).filter(
         (id) => !switching || source?.id !== id,
       );
-      const found: { id: string; name: string }[] = [];
-      let failed = 0;
+      const names = new Map<string, string>();
       for (const id of list) {
         try {
-          const idx = await openIndex(drive.store(id), [], this.c.cache);
-          if (idx.staged) {
-            failed++;
-            continue;
-          }
-          found.push({ id, name: idx.name });
+          const saved = this.c.settings.previous(drive.id, id);
+          if (saved) names.set(id, saved.name);
         } catch {
+          // A corrupt local record must not hide other choices. Re-read it
+          // strictly before opening that particular vault.
           this.guard();
-          failed++;
         }
       }
+      let failed = 0;
       this.page(switching ? "切换远程库" : "加入远程库", () => {
-        if (failed) this.note(failed + " 个库未完成核验，不能加入。", true);
+        const known = list.flatMap((id) => {
+          const name = names.get(id);
+          return name ? [{ id, name }] : [];
+        });
+        const options = new Map(vaultOptions(known, list));
+        if (failed)
+          this.note(failed + " 个库未能读取名称，仍可按编号核对。", true);
         this.select(
-          vaultOptions(found, list),
+          list.map((id) => [
+            id,
+            options.get(id) ?? vaultNumber(id, list) + " · 待核对",
+          ]),
           async (id) => {
             this.guard();
             ensure(
@@ -1003,8 +1130,19 @@ export class Center extends Modal {
                 list.includes(id),
             );
             const saved = this.c.settings.previous(drive.id, id);
-            const idx = await openIndex(drive.store(id), [], this.c.cache);
-            ensure(!idx.staged);
+            const seen = saved
+              ? (await readLedger(this.app.vault, saved, this.c.cache)).seen
+              : [];
+            this.guard();
+            const idx = await openIndex(
+              drive.store(id),
+              seen,
+              this.c.cache,
+              this.report,
+            );
+            this.guard();
+            ensure(!idx.staged, "迁移候选尚未激活，不能加入。");
+            names.set(id, idx.name);
             this.page(switching ? "确认切换远程库" : "确认加入", () => {
               if (saved)
                 this.note(
@@ -1012,7 +1150,7 @@ export class Center extends Modal {
                   true,
                 );
               this.note(
-                drive.label + " · " + idx.name + " · " + id.slice(0, 8),
+                drive.label + " · " + idx.name + " · " + vaultNumber(id, list),
               );
               this.row(
                 mode === "sync" ? "同步" : "单向传输",
@@ -1026,6 +1164,8 @@ export class Center extends Modal {
                     this.c.s === source && (!source || source.old || switching),
                   );
                   await consistent(drive.store(id), idx);
+                  this.guard();
+                  ensure(this.c.s === source, "本机绑定已变化，请重新核对。");
                   await this.c.bind(id, idx.name, drive.id, mode);
                   this.home(
                     switching
@@ -1039,6 +1179,39 @@ export class Center extends Modal {
           },
           "核对远程库",
         );
+        if (names.size < list.length)
+          this.row(
+            "不知道编号？",
+            "可在原设备的「管理连接」查看编号，或按需读取库名。",
+            "读取库名",
+            async () => {
+              failed = 0;
+              const missing = list.filter((id) => !names.has(id));
+              for (const [i, id] of missing.entries()) {
+                this.guard();
+                try {
+                  const name = await remoteName(
+                    drive.store(id),
+                    this.c.cache,
+                    (text) =>
+                      this.report(
+                        "读取库名 " +
+                          (i + 1) +
+                          " / " +
+                          missing.length +
+                          " · " +
+                          text,
+                      ),
+                  );
+                  names.set(id, name);
+                } catch {
+                  this.guard();
+                  failed++;
+                }
+              }
+              this.show(this.frame!);
+            },
+          );
       });
       return;
     }
@@ -1059,13 +1232,7 @@ export class Center extends Modal {
             " · " +
             s.id.slice(0, 8),
         );
-        if (
-          !s.pending &&
-          !s.inFlight &&
-          !s.pause &&
-          !s.retryJournal &&
-          !s.manualResume
-        ) {
+        if (unlocked(s) && !s.manualResume) {
           this.row(
             "切换远程库",
             "先核验新库；旧库的设置和数据会保留。",
@@ -1073,7 +1240,7 @@ export class Center extends Modal {
             () => this.connect(false, true),
           );
         }
-        if (!s.pending && !s.inFlight && !s.pause && !s.retryJournal)
+        if (unlocked(s))
           this.row(
             "重命名",
             "只改变显示名称，不移动数据。",
@@ -1249,20 +1416,17 @@ export class Center extends Modal {
           !draft.verifyFull || (draft.sendFiles && draft.receiveFiles),
           "完整性核对需要启用附件上传和下载。",
         );
-        const next = change(s, draft);
+        const next = change(s, draft, explicitNew);
         if (next === s) return this.home("规则没有变化。");
-        if (
-          !explicitNew &&
-          (next.exclude !== s.exclude ||
-            next.sendFiles !== s.sendFiles ||
-            next.network !== s.network)
-        )
-          next.confirmNew = true;
         this.page(
           "核对新规则",
           () => {
             this.frame!.dirty = changed;
-            this.note("保存本身不传输；须另行核对最新差异。");
+            this.note(
+              next.ready
+                ? "确认保存后按本机新规则执行，无需再次核对范围。"
+                : "保存本身不传输；须核对最新差异。",
+            );
             this.note(this.scopeText(next), !next.confirmNew);
             if (next.confirmNew && !draft.confirmNew)
               this.note("范围已变，原授权不可沿用。新文件将先等待确认。", true);
@@ -1277,7 +1441,11 @@ export class Center extends Modal {
               "确认保存",
               async () => {
                 await this.c.save(next);
-                this.home("规则已保存，核对前不执行任务。");
+                this.home(
+                  next.ready
+                    ? "规则已生效。"
+                    : "规则已保存，核对前不执行任务。",
+                );
               },
               true,
             );
@@ -1417,10 +1585,8 @@ export class Center extends Modal {
     }
     if (p.stats.removed)
       this.note("日常删除会传到另一端，正文至少保护 30 天。", true);
-    if (p.state.verifyFull && p.task === "upload")
-      this.note("全部核验后可随本轮建立当日恢复点。");
   }
-  private async review(s: LocalState) {
+  private async review(s: LocalState, enableUpload = false) {
     const task = s.mode === "sync" ? "sync" : "upload";
     const { plan, store, valid } = await this.c.inspect(
       task,
@@ -1428,7 +1594,9 @@ export class Center extends Modal {
       this.guard,
     );
     this.page("核对传输范围", () => {
-      this.details(plan);
+      this.details(
+        enableUpload ? { ...plan, state: { ...s, autoUpload: true } } : plan,
+      );
       this.note(
         "内容未经插件加密。请勿同时使用其他同步工具。核对本机范围不执行手动传输。",
         true,
@@ -1437,14 +1605,22 @@ export class Center extends Modal {
         "确认本机范围",
         s.manualResume
           ? "仍需手动继续或结束上次任务。"
-          : automated(s)
-            ? "关闭控制中心后按自动设置运行。"
+          : enableUpload || automated(s)
+            ? s.mode === "oneway"
+              ? "确认后在前台自动检查。"
+              : "关闭控制中心后按自动设置运行。"
             : "本机仅手动执行。",
-        "确认范围",
+        enableUpload ? "确认并启用自动上传" : "确认范围",
         async () => {
           valid();
-          await this.c.approve(plan, store);
-          this.home("范围已确认。");
+          await this.c.approve(plan, store, enableUpload);
+          this.home(
+            enableUpload || automated(s)
+              ? s.mode === "oneway"
+                ? "已确认，将在前台自动检查。"
+                : "已确认，关闭控制中心后自动检查。"
+              : "范围已确认。",
+          );
         },
         true,
       );
@@ -1456,23 +1632,45 @@ export class Center extends Modal {
     acceptNew = false,
     choices?: Map<string, Choice>,
   ) {
-    const out = await this.c.run(
-      task,
-      "manual",
-      this.report,
-      this.guard,
-      plan,
-      acceptNew,
-      choices,
-    );
-    this.home(out.point ? "已创建整库恢复点。" : "");
+    try {
+      const out = await this.c.run(
+        task,
+        "manual",
+        this.report,
+        this.guard,
+        plan,
+        acceptNew,
+        choices,
+      );
+      this.home(out.point ? "已创建整库恢复点。" : "");
+    } catch (error) {
+      if (!this.stopped && task === "upload" && this.c.s?.pause) {
+        this.home();
+        return;
+      }
+      throw error;
+    }
   }
   private async plan(task: Task) {
     const { plan: p } = await this.c.inspect(task, this.report, this.guard);
+    this.showPlan(p);
+  }
+  private showPlan(p: Plan, message = "") {
+    const task = p.task;
     this.page(actionNames[task] + "差异", () => {
+      if (message) this.note(message);
       this.details(p);
       const can = p.stats.up + p.stats.down + p.stats.removed;
       const fresh = p.rows.filter((r) => r.kind === "confirm");
+      if (
+        task === "upload" &&
+        p.state.verifyFull &&
+        !p.notesOnly &&
+        !p.stats.deferred &&
+        p.stats.pending === fresh.length &&
+        (can || fresh.length)
+      )
+        this.note("全部核验后可随本轮建立当日恢复点。");
       if (can)
         this.row(
           "执行安全项目",
@@ -2079,7 +2277,7 @@ export class Center extends Modal {
       this.note(
         "有效恢复点 " + list.active.length + " / 10 · 相同内容不重复创建。",
       );
-      if (Platform.isDesktopApp && s.verifyFull && s.ready && !s.pause)
+      if (Platform.isDesktopApp && s.verifyFull && s.ready && unlocked(s))
         this.row(
           "手动建立恢复点",
           "按当前远程库完整版本核验，不替换原库。",
@@ -2185,10 +2383,6 @@ export class Center extends Modal {
     const { idx, store } = await this.remote(),
       s = this.c.state();
     const x = await space(store, idx, policy(this.app), this.c.ledger);
-    if (!!s.maintenance !== x.blocked) {
-      s.maintenance = x.blocked;
-      await this.c.save(s);
-    }
     this.page("存储空间", () => {
       this.note(
         "网盘可用 " +
@@ -2230,10 +2424,9 @@ export class Center extends Modal {
           x.pointBlocked,
         );
       this.note(
-        "以上为目录统计，不是实际计费。未关联数据可能还在上传，过期内容也可能被其他设备使用，暂不删除。",
-        x.blocked,
+        "以上为目录统计，不是实际计费。未关联不代表已过期，归属不明的暂不删除。只清理经核验已过期且不再被引用的内容。",
       );
-      if (s.mode === "oneway" && s.ready && !s.pause)
+      if (s.mode === "oneway" && s.ready && unlocked(s))
         this.row(
           "本机以外的资料",
           "可批量选择保留或明确移除。本机缺少文件不会自动联删。",

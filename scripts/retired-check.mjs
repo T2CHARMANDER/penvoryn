@@ -12,6 +12,10 @@ const read = async (file) =>
 const retiredUpload =
   /保存定时|上传间隔|定时自动上传|定时上传|执行时间（本机）|下次上传检查|每周一次|错过多次只补一次|上传时间已保存|penvoryn-schedule|scheduleAt|uploadSchedule|\.(?:due|minutes|hour)\b|525600|22:00/;
 const checks = [
+  [
+    "旧上传拦截、笼统短读错误及等待页",
+    /未确认对象超过维护保护线|已到空间维护保护线|orphanCount\s*>\s*256|下载不完整。请检查网络后重试|本轮结束后自动显示操作选项|finishWait|\.inspectedAt\b|\.maintenance\b|\.blocked\b/,
+  ],
   ["旧上传时间表及控件", retiredUpload],
   ["旧页尾返回按钮", /["']返回(?:首页|文件历史)["']|this\.back\(\)/],
   [

@@ -1,6 +1,6 @@
 import type { TFile } from "obsidian";
 import { replacementGuard } from "./catalog";
-import { ensure, type Report } from "./core";
+import { ensure, type Report, yieldToHost } from "./core";
 import {
   type LocalState,
   type Stats,
@@ -8,6 +8,7 @@ import {
   type Origin,
   emptyStats,
   hashText,
+  uint,
 } from "./state";
 import { archivePath } from "./archive";
 import { inventory, exclusions, inConfigDir } from "./obsidian/vault-preview";
@@ -54,6 +55,7 @@ export type Row = {
   heads: Version[];
   base?: Base;
   detail?: string;
+  unstable?: true;
   warning?: string;
   move?: string;
 };
@@ -198,6 +200,15 @@ function preventCollisions(paths: Iterable<string>) {
   };
 }
 export class Fingerprints {
+  private cursor = 0;
+  // Spend a bounded part of an edit-triggered pass auditing older hashes.
+  // File events and changed remote heads always bypass this budget.
+  audit(count: number) {
+    const start = this.cursor % Math.max(1, count);
+    const width = Math.min(256, Math.ceil(count / 16));
+    this.cursor = start + width;
+    return (offset: number) => (offset + count - start) % count < width;
+  }
   private table = new WeakMap<
     TFile,
     { time: number; size: number; hash: string; path: string; since: number }
@@ -208,7 +219,7 @@ export class Fingerprints {
     if (file) this.table.delete(file);
     else this.table = new WeakMap();
   }
-  async hash(input: Input, base?: Base) {
+  async hash(input: Input, base?: Base, audit = true) {
     const item = this.table.get(input.file),
       seq = this.seq;
     if (
@@ -218,7 +229,7 @@ export class Fingerprints {
       item.size === input.size &&
       item.time === input.time &&
       Date.now() >= item.since &&
-      Date.now() < item.since + 15 * 60000
+      (!audit || Date.now() < item.since + 15 * 60000)
     )
       return item.hash;
     const hash = await compute(input);
@@ -272,7 +283,13 @@ export async function scan(
     ),
   );
   const rows: Row[] = [];
+  const audit = task === "upload" ? cache?.audit(paths.size) : undefined;
   for (const path of [...paths].sort()) {
+    if (rows.length % 256 === 0) {
+      local.report("核对文件 " + rows.length + " / " + paths.size);
+      if (rows.length && rows.length % 512 === 0) await yieldToHost();
+      local.guard();
+    }
     const file = files.get(path),
       heads = index.heads.get(path) ?? [],
       head = heads[0],
@@ -351,11 +368,17 @@ export async function scan(
           !state.returning;
         input.hash =
           cache && file.stat.size !== 0
-            ? await cache.hash(input, trusted ? base : undefined)
+            ? await cache.hash(
+                input,
+                trusted ? base : undefined,
+                audit?.(rows.length - 1),
+              )
             : await compute(input);
         row.input = input;
       } catch (e) {
         if (e instanceof Changed) {
+          local.guard();
+          row.unstable = true;
           row.kind = "check";
           row.detail = "文件正在变化或长度不符，请稍后重试";
           continue;
@@ -426,7 +449,7 @@ export async function scan(
     (r) =>
       r.kind === "deleteLocal" ||
       r.kind === "deleteRemote" ||
-      (r.kind === "check" && !r.input && r.base?.hash),
+      (r.kind === "check" && !files.has(r.path) && !r.input && r.base?.hash),
   );
   const suspect =
     summary.review > 0 ||
@@ -494,6 +517,7 @@ export type Actions = {
   remember: Guard["remember"];
   retry?: Guard["retry"];
   drafts?: DraftSlices;
+  session?: import("./upload").UploadSession;
   receipt?: ReadonlyMap<string, Mutation>;
   commit: () => Promise<void>;
   report: Report;
@@ -614,6 +638,30 @@ function classify(plan: Plan, a: Actions) {
     return row;
   });
 }
+// A normal transfer is not a space audit. Check every branch the chosen
+// operation would supersede, including packed slices and conflict parents.
+// The provider lists only the affected directories, never a filtered
+// inventory for retention. Deletes still require a complete body read.
+async function checkPredecessors(store: Store, rows: Row[], ledger: Ledger) {
+  const bounds = new Map<string, number>();
+  for (const row of rows)
+    for (const head of row.heads)
+      for (const [id, start, length] of head.content?.parts ?? [])
+        bounds.set(id, Math.max(bounds.get(id) ?? 0, start + length));
+  if (bounds.size) {
+    const sizes = await store.list("objects", new Set(bounds.keys()));
+    for (const [id, end] of bounds) {
+      const size = sizes.get(id);
+      ensure(uint(size) && size >= end, "云端原版本不完整，已阻止替换。");
+    }
+  }
+  if (ledger.checkpoints.size) {
+    const known = await store.list("checkpoint");
+    for (const id of ledger.checkpoints)
+      ensure(known.has(id), "缺少已确认恢复点，已阻止提交。");
+  }
+}
+
 export async function execute(
   plan: Plan,
   store: Store,
@@ -651,6 +699,17 @@ export async function execute(
   };
   a.report("核对云端版本");
   await check();
+  const outgoing = updates.concat(
+    incoming.filter(
+      (r) => plan.task === "sync" && r.choice && r.heads.length > 1,
+    ),
+  );
+  if (outgoing.length) {
+    a.report("核对待更新的云端版本");
+    await checkPredecessors(store, outgoing, ledger);
+    await a.verify();
+    local.guard();
+  }
   if (plan.task !== "upload" && local.stream) {
     await local.reconcileStages(
       (function* () {
@@ -682,6 +741,7 @@ export async function execute(
     for (const v of list) if (v.content) live.add(v.version);
   for (const id of ledger.kept) if (!live.has(id)) ledger.kept.delete(id);
   if (updates.length) {
+    a.session?.begin(updates.length);
     const candidates: typeof updates = [];
     const dataCache = new ReadBatch(
       updates
@@ -708,6 +768,7 @@ export async function execute(
       a.receipt,
       replacements,
       a.drafts,
+      a.session,
     );
     // A batch can change while its last block is in flight. Reject obvious
     // stale inputs before creating a journal page. The full byte comparison
@@ -910,5 +971,6 @@ export async function execute(
   if (incoming.length) await check();
   else await a.verify();
   await a.commit();
-  return { stats, index: active, pending, settled };
+  const unstable = plan.rows.filter((r) => r.unstable).length;
+  return { stats, index: active, pending, settled, unstable };
 }

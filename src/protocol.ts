@@ -7,6 +7,8 @@ import {
   validId,
   isList,
   isRecord,
+  yieldToHost,
+  type Report,
   MAX,
   Failure,
 } from "./core";
@@ -31,12 +33,18 @@ export interface Fence {
 export interface Store {
   fence?: Fence;
   id: string;
-  list(kind: Kind): Promise<Map<string, number>>;
+  list(kind: Kind, objects?: ReadonlySet<string>): Promise<Map<string, number>>;
   hasObject(id: string, size?: number): Promise<boolean>;
   token?(kind: Kind, key: string): string | undefined;
   get(kind: Kind, id: string, range?: ByteRange): Promise<ArrayBuffer>;
   put(kind: Kind, id: string, bytes: ArrayBuffer): Promise<void>;
   available(): Promise<number>;
+  preflight?(
+    kind: "journal" | "checkpoint",
+    id: string,
+    size: number,
+    parent?: string,
+  ): Promise<void>;
 }
 export type Part = [string, number, number];
 export type Content = { size: number; hash: string; parts: Part[] };
@@ -192,13 +200,19 @@ export async function verified(
   if (identity) cache?.add(key, bytes);
   return bytes;
 }
-export async function putChecked(store: Store, kind: Kind, bytes: ArrayBuffer) {
+export async function putChecked(
+  store: Store,
+  kind: Kind,
+  bytes: ArrayBuffer,
+  stored?: () => void,
+) {
   ensure(
     bytes.byteLength > 0 && bytes.byteLength <= MAX,
     "索引或对象超过安全分块大小。",
   );
   const id = await digest(bytes);
   await store.put(kind, id, bytes);
+  stored?.();
   await verified(store, kind, id);
   return id;
 }
@@ -283,10 +297,16 @@ export function validBundle(x: unknown): x is Bundle {
     (x.items === 0) === (x.pages.length === 0)
   );
 }
-export async function* readPages(store: Store, batch: Bundle, cache?: Cache) {
+export async function* readPages(
+  store: Store,
+  batch: Bundle,
+  cache?: Cache,
+  step?: () => void,
+) {
   ensure(validBundle(batch));
   let count = 0;
   for (const id of batch.pages) {
+    step?.();
     const list = json(await verified(store, "pages", id, cache));
     ensure(Array.isArray(list) && list.length > 0 && list.length <= 10000);
     for (const row of list) {
@@ -437,17 +457,20 @@ export async function enumerate(store: Store, seen: Iterable<string> = []) {
     ensure(ids.has(id), "云端已确认记录缺失，已阻止写入。");
   return ids;
 }
-export async function openIndex(
+async function journalPlan(
   store: Store,
-  seen: Iterable<string> = [],
+  seen: Iterable<string>,
   cache?: Cache,
+  report?: Report,
 ) {
+  report?.("核对远程提交目录");
   const ids = await enumerate(store, seen);
   const graph = new Map<string, Journal>();
   const landed = new Map<string, number>();
   const kids = new Map<string, string[]>(),
     degree = new Map<string, number>();
   for (const id of ids) {
+    report?.("核对远程提交 " + (graph.size + 1) + " / " + ids.size);
     const j = json(await verified(store, "journal", id, cache));
     journal(j, store.id);
     graph.set(id, j);
@@ -461,29 +484,11 @@ export async function openIndex(
       kids.set(p, children);
     }
   }
-  if ([...graph.values()].some((j) => j.batch.pages.length)) {
-    const listed = await store.list("pages");
-    for (const j of graph.values())
-      for (const page of j.batch.pages)
-        ensure(listed.has(page), "已确认的索引缺页，已停止。");
-  }
   const roots = [...ids].filter((id) => !degree.get(id));
   ensure(roots.length === 1, "远程库未完成初始化或存在多个身份，请核对。");
-  const versions = new Map<string, Version>(),
-    history = new Map<string, Version[]>(),
-    heads = new Map<string, Version[]>();
-  const used = new Set<string>(),
-    pageIds = new Set<string>();
   let name = "";
   const root = roots[0]!;
   const managed = graph.get(root)!.v === 3;
-  const retired = new Set<string>();
-  const dropped = new Set<string>();
-  const discarded = new Set<string>();
-  const linked = new Set<string>();
-  const pointParents = new Map<string, string>();
-  const readers = new Map<string, string>();
-  const decisions = new Map<string, string>();
   const migration = graph.get(root)!.migration;
   const source = migration && "candidate" in migration ? migration : undefined;
   let staged = !!source;
@@ -497,6 +502,100 @@ export async function openIndex(
           (j.prior.length <= 1 && (kids.get(commit)?.length ?? 0) <= 1)),
       "远程提交顺序不完整。",
     );
+    if (commit !== root && staged) {
+      ensure(
+        j.migration &&
+          "activate" in j.migration &&
+          j.migration.activate === root &&
+          j.prior[0] === root &&
+          graph.get(root)!.device === j.device &&
+          j.name === name,
+        "迁移候选尚未激活。",
+      );
+      staged = false;
+    } else if (commit !== root)
+      ensure(
+        !j.migration && (!source || !j.prior.includes(root)),
+        "候选分支异常。",
+      );
+    if (j.name) name = j.name;
+    for (const k of (kids.get(commit) ?? []).sort()) {
+      const n = degree.get(k)! - 1;
+      degree.set(k, n);
+      if (n === 0) queue.push(k);
+    }
+  }
+  ensure(queue.length === ids.size, "索引存在循环。");
+  const tips = [...ids].filter((x) => !kids.has(x)).sort();
+  return {
+    ids,
+    graph,
+    landed,
+    queue,
+    root,
+    managed,
+    source,
+    staged,
+    name,
+    tips,
+  };
+}
+
+// The display name lives in the commit chain. Reading it never opens file
+// indexes and cannot substitute for opening and rechecking the chosen vault.
+export async function remoteName(store: Store, cache: Cache, report: Report) {
+  const plan = await journalPlan(store, [], cache, report);
+  ensure(!plan.staged, "迁移候选尚未激活。");
+  return plan.name;
+}
+
+export async function openIndex(
+  store: Store,
+  seen: Iterable<string> = [],
+  cache?: Cache,
+  report?: Report,
+) {
+  const {
+    ids,
+    graph,
+    landed,
+    queue,
+    root,
+    managed,
+    source,
+    staged,
+    name,
+    tips,
+  } = await journalPlan(store, seen, cache, report);
+  let checkedPages = 0;
+  const totalPages = [...graph.values()].reduce(
+    (n, j) => n + j.batch.pages.length,
+    0,
+  );
+  if (totalPages) {
+    report?.("核对远程索引目录");
+    const listed = await store.list("pages");
+    for (const j of graph.values())
+      for (const page of j.batch.pages)
+        ensure(listed.has(page), "已确认的索引缺页，已停止。");
+  }
+  const versions = new Map<string, Version>(),
+    history = new Map<string, Version[]>(),
+    heads = new Map<string, Version[]>();
+  const used = new Set<string>(),
+    pageIds = new Set<string>();
+  const retired = new Set<string>();
+  const dropped = new Set<string>();
+  const discarded = new Set<string>();
+  const linked = new Set<string>();
+  const pointParents = new Map<string, string>();
+  const readers = new Map<string, string>();
+  const decisions = new Map<string, string>();
+  const step =
+    report &&
+    (() => report("核对远程索引 " + ++checkedPages + " / " + totalPages));
+  for (const commit of queue) {
+    const j = graph.get(commit)!;
     if (managed && j.prior.length) {
       const before = j.prior[0]!;
       if (j.point) decisions.set(successor(store.id, before, null), j.point);
@@ -527,28 +626,12 @@ export async function openIndex(
       ensure(!retired.has(key));
       retired.add(key);
     }
-    if (commit !== root && staged) {
-      ensure(
-        j.migration &&
-          "activate" in j.migration &&
-          j.migration.activate === root &&
-          j.prior[0] === root &&
-          graph.get(root)!.device === j.device &&
-          j.name === name,
-        "迁移候选尚未激活。",
-      );
-      staged = false;
-    } else if (commit !== root)
-      ensure(
-        !j.migration && (!source || !j.prior.includes(root)),
-        "候选分支异常。",
-      );
-    if (j.name) name = j.name;
     for (const page of j.batch.pages) {
       ensure(!dropped.has(page));
       pageIds.add(page);
     }
-    for await (const row of readPages(store, j.batch, cache)) {
+    for await (const row of readPages(store, j.batch, cache, step)) {
+      if (versions.size && versions.size % 512 === 0) await yieldToHost();
       mutation(row);
       ensure(
         !row.importedDeletion || (source && commit === root),
@@ -575,13 +658,7 @@ export async function openIndex(
       list.push(item);
       history.set(item.path, list);
     }
-    for (const k of (kids.get(commit) ?? []).sort()) {
-      const n = degree.get(k)! - 1;
-      degree.set(k, n);
-      if (n === 0) queue.push(k);
-    }
   }
-  ensure(queue.length === ids.size, "索引存在循环。");
   for (const v of versions.values())
     if (!used.has(v.version)) {
       const list = heads.get(v.path) ?? [];
@@ -590,7 +667,6 @@ export async function openIndex(
     }
   for (const list of heads.values())
     list.sort((a, b) => a.version.localeCompare(b.version));
-  const tips = [...ids].filter((x) => !kids.has(x)).sort();
   if (retired.size) {
     for (const list of heads.values())
       for (const v of list)
@@ -821,6 +897,14 @@ export async function publish(
   journal(j, store.id);
   const bytes = encode(j);
   const id = await digest(bytes);
+  await store.preflight?.(
+    "journal",
+    id,
+    bytes.byteLength,
+    managed && idx
+      ? successor(store.id, idx.tips[0]!, j.point ?? null)
+      : undefined,
+  );
   await consistent(store, idx);
   await guard.check();
   guard.remember("journal", id, JSON.stringify(j));

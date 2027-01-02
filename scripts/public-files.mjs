@@ -51,6 +51,7 @@ const allowed = [
     "protocol",
     "state",
     "transfer",
+    "upload",
   ].map((k) => "src/" + k + ".ts"),
   ...[
     "baidu",

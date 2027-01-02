@@ -299,13 +299,189 @@ const {
   digest,
   encode,
 } = load(["legacy", "core", "protocol", "state", "blocks"]);
+test("empty metadata refresh is bounded and never weakens read checks", async () => {
+  const api = fake();
+  let mode, metas, bodies;
+  const { drive } = await setup({
+    send: async (req) => {
+      const res = await api.send(req);
+      if (!mode) return res;
+      const u = new URL(req.url);
+      if (u.searchParams.get("method") === "filemetas") {
+        metas++;
+        const [item] = res.json.list;
+        if (mode === "denied") return { ...res, json: { errno: -6, list: [] } };
+        if (mode === "limited") return { ...res, status: 429 };
+        if (mode === "invalid")
+          return { ...res, json: { errno: 0, list: [null] } };
+        if (mode === "multiple")
+          return { ...res, json: { errno: 0, list: [item, item] } };
+        if (mode === "missing") return { ...res, json: { errno: 0 } };
+        if (mode === "entryError")
+          return { ...res, json: { errno: 0, list: [{ ...item, errno: -6 }] } };
+        if (
+          mode === "twice" ||
+          (metas === 1 && mode !== "late") ||
+          (metas === 2 && mode === "late")
+        )
+          return { ...res, json: { errno: 0, list: [] } };
+        if (mode === "foreign") item.fs_id++;
+        if (mode === "moved") item.path += ".extra";
+        if (mode === "resized") item.size++;
+        if (mode === "unsafe") item.dlink = "https://example.org";
+      } else if (u.pathname === "/download") {
+        bodies++;
+        if (["late", "early"].includes(mode)) return { ...res, status: 404 };
+        if (mode === "short")
+          return { ...res, arrayBuffer: utf8("abc").buffer };
+        if (mode === "corrupt")
+          return { ...res, arrayBuffer: utf8("xyzABC").buffer };
+      }
+      return res;
+    },
+  });
+  const store = await drive.prepare(uuid());
+  const data = utf8("abcdef").buffer;
+  const key = await putChecked(store, "objects", data);
+  const writes = api.uploads.length;
+  for (mode of [
+    "whole",
+    "range",
+    "twice",
+    "early",
+    "late",
+    "short",
+    "foreign",
+    "moved",
+    "resized",
+    "unsafe",
+    "corrupt",
+    "invalid",
+    "multiple",
+    "denied",
+    "limited",
+    "missing",
+    "entryError",
+  ]) {
+    metas = bodies = 0;
+    if (mode === "whole")
+      assert.deepEqual(await verified(store, "objects", key), data);
+    else if (mode === "range")
+      assert.deepEqual(
+        await store.get("objects", key, { start: 1, length: 3 }),
+        utf8("bcd").buffer,
+      );
+    else await assert.rejects(verified(store, "objects", key));
+    assert.equal(
+      metas,
+      [
+        "invalid",
+        "multiple",
+        "denied",
+        "limited",
+        "missing",
+        "entryError",
+      ].includes(mode)
+        ? 1
+        : 2,
+      mode,
+    );
+    assert.equal(
+      bodies,
+      ["whole", "range", "early", "late", "short", "corrupt"].includes(mode)
+        ? 1
+        : 0,
+      mode,
+    );
+    assert.equal(api.uploads.length, writes);
+  }
+});
+
+test("direct 404 refreshes only a matching read, even for ranges", async () => {
+  const api = fake();
+  let mode, metas, bodies;
+  const { drive } = await setup({
+    send: async (req) => {
+      const res = await api.send(req);
+      if (!mode) return res;
+      const url = new URL(req.url);
+      if (url.searchParams.get("method") === "filemetas") {
+        metas++;
+        if (mode === "api") return { ...res, status: 404 };
+        const meta = res.json.list[0];
+        meta.dlink += "&ticket=" + metas;
+        if (metas === 2 && mode === "changed") meta.fs_id++;
+        if (metas === 2 && mode === "invalid") meta.size++;
+        if (metas === 2 && mode === "untrusted")
+          meta.dlink = "https://example.org";
+      } else if (url.pathname === "/download") {
+        bodies++;
+        if (bodies === 1 || mode === "gone") return { ...res, status: 404 };
+        if (mode === "corrupt")
+          return { ...res, arrayBuffer: utf8("xyzABC").buffer };
+      }
+      return res;
+    },
+  });
+  const store = await drive.prepare(uuid());
+  const data = utf8("abcdef").buffer;
+  const key = await putChecked(store, "objects", data);
+  const writes = api.uploads.length;
+  for (mode of [
+    "whole",
+    "range",
+    "gone",
+    "api",
+    "changed",
+    "invalid",
+    "untrusted",
+    "corrupt",
+  ]) {
+    metas = bodies = 0;
+    const start = api.calls.length;
+    if (mode === "range")
+      assert.deepEqual(
+        await store.get("objects", key, { start: 1, length: 3 }),
+        utf8("bcd").buffer,
+      );
+    else if (mode === "whole")
+      assert.deepEqual(await verified(store, "objects", key), data);
+    else await assert.rejects(verified(store, "objects", key));
+    assert.equal(metas, mode === "api" ? 1 : 2);
+    assert.equal(
+      bodies,
+      mode === "api"
+        ? 0
+        : ["changed", "invalid", "untrusted"].includes(mode)
+          ? 1
+          : 2,
+    );
+    const calls = api.calls.slice(start);
+    assert(calls.every((r) => r.method === "GET"));
+    assert.equal(api.uploads.length, writes);
+    const reads = calls.filter((r) => new URL(r.url).pathname === "/download");
+    for (const [i, r] of reads.entries()) {
+      assert.equal(new URL(r.url).searchParams.get("ticket"), String(i + 1));
+      assert.equal(r.headers.Range, mode === "range" ? "bytes=1-3" : undefined);
+    }
+  }
+});
 test("scoped byte download rejects unsolicited full data and bad ranges", async () => {
   const api = fake();
   let mode = "ok";
+  const requested = [];
   const { drive } = await setup({
     send: async (req) => {
       const r = await api.send(req);
       if (!req.headers.Range) return r;
+      requested.push(req.headers.Range);
+      if (mode === "busy" || mode === "short") {
+        const fault = mode;
+        mode = "ok";
+        return fault === "busy"
+          ? { ...r, status: 500 }
+          : { ...r, arrayBuffer: r.arrayBuffer.slice(0, -1) };
+      }
       if (mode === "full")
         return { status: 200, arrayBuffer: utf8("abcdef").buffer };
       if (mode === "bad")
@@ -317,7 +493,16 @@ test("scoped byte download rejects unsolicited full data and bad ranges", async 
   const key = await putChecked(store, "objects", utf8("abcdef").buffer);
   const slice = () => store.get("objects", key, { start: 1, length: 3 });
   assert.deepEqual(await slice(), utf8("bcd").buffer);
-  for (mode of ["full", "bad"]) await assert.rejects(slice());
+  for (mode of ["full", "bad"]) {
+    requested.length = 0;
+    await assert.rejects(slice());
+    assert.deepEqual(requested, ["bytes=1-3"]);
+  }
+  for (mode of ["busy", "short"]) {
+    requested.length = 0;
+    assert.deepEqual(await slice(), utf8("bcd").buffer);
+    assert.deepEqual(requested, ["bytes=1-3", "bytes=1-3"]);
+  }
   await assert.rejects(store.get("objects", key, { start: 4, length: 3 }));
 });
 test("only v2 namespace; stable identity, names and non-overwriting addressing", async () => {
@@ -350,7 +535,7 @@ test("only v2 namespace; stable identity, names and non-overwriting addressing",
     ),
   );
 });
-test("directory probes bypass URL-cached snapshots without changing other requests", async () => {
+test("only directory listings add nonces; link reads also bypass cached responses", async () => {
   const api = fake(),
     seen = new Map();
   const { drive } = await setup({
@@ -389,7 +574,13 @@ test("directory probes bypass URL-cached snapshots without changing other reques
       nonces.add(q.get("_"));
     } else {
       assert(!q.has("_"));
-      assert.equal(req.headers["Cache-Control"], undefined);
+      const link =
+        q.get("method") === "filemetas" ||
+        new URL(req.url).pathname === "/download";
+      assert.equal(
+        req.headers["Cache-Control"],
+        link ? "no-cache, no-store" : undefined,
+      );
     }
   }
   assert(nonces.size > 5);

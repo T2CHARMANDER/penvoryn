@@ -130,11 +130,49 @@ test("no-op and equivalent exclusion rules preserve authority, and pauses", () =
     assert.equal(change(s, { ...s, exclude: rule }), s);
   }
   const t = change(s, { ...s, exclude: "other" });
-  assert(!t.ready);
+  assert(t.ready && !t.review && t.confirmNew);
+  assert.equal(change(s, { ...s, exclude: "other" }, true).confirmNew, false);
   assert.notEqual(t.generation, s.generation);
+  assert.equal(change(s, { ...s, exclude: "Folder\nOther" }).confirmNew, false);
+  assert.equal(change(s, { ...s, sendFiles: true }).confirmNew, true);
+  assert.equal(change(s, { ...s, network: "wifi" }).confirmNew, false);
   const pause = { ...s, pause: "wait", review: "held", ready: false };
   assert.equal(change(pause, { ...pause }), pause);
   assert(!eligible(pause));
+});
+test("sync automation reuses only the same approved scope, never an unsafe state", () => {
+  const first = fresh(uuid(), uuid(), "Example");
+  const s = { ...first, ready: true, exclude: "Private/" };
+  const enable = (base) => change(base, { ...base, autoSync: true });
+  const on = enable(s);
+  assert(eligible(on));
+  assert(on.confirmNew && !on.review);
+  assert.equal(on.generation, s.generation);
+  const off = change(on, { ...on, autoSync: false });
+  assert(off.ready && !eligible(off));
+  assert.deepEqual(enable(off), on);
+  for (const other of [
+    first,
+    { ...s, ready: false, review: "scope" },
+    { ...s, pause: "verify" },
+    { ...s, manualResume: "sync" },
+  ]) {
+    assert(!eligible(enable(other)));
+  }
+  for (const edits of [
+    { mode: "oneway", autoUpload: true },
+    { network: "wifi" },
+    { exclude: "" },
+    { sendFiles: true },
+    { receiveFiles: true },
+    { confirmNew: false },
+  ]) {
+    const next = change(s, { ...s, ...edits, autoSync: true }, true);
+    assert(!next.ready && next.review && !eligible(next));
+    assert.notEqual(next.generation, s.generation);
+  }
+  for (const flag of ["old", "pending", "inFlight", "retryJournal"])
+    assert.throws(() => enable({ ...s, [flag]: true }));
 });
 test("one-way upgrade discards retired fields, never grants new authority", () => {
   const s = fresh(uuid(), uuid(), "Example", "oneway");
@@ -158,7 +196,8 @@ test("one-way upgrade discards retired fields, never grants new authority", () =
   const off = change(s, { ...s, autoUpload: false });
   assert(off.ready && off.generation === s.generation && !eligible(off));
   const on = change(off, { ...off, autoUpload: true });
-  assert(!on.ready && on.review);
+  assert(on.ready && !on.review && eligible(on));
+  assert.equal(on.generation, off.generation);
   mark(s, {
     ...emptyStats(),
     up: 1,

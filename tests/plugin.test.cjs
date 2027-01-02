@@ -25,7 +25,7 @@ async function launch({
     events = new Map(),
     intervals = [],
     timers = [];
-  let scheduled;
+  const scheduled = new Map();
   const display = [];
   const buttons = new Map();
   // Keep the modal's feedback timer separate from the plugin's scheduler.
@@ -92,6 +92,7 @@ async function launch({
     createEl(tag, opts) {
       if (opts?.text) display.push(opts.text);
       const el = element();
+      el.parentElement = this;
       if (tag === "input") {
         el.value = opts.value ?? "";
         fields.push({ opts, el });
@@ -376,16 +377,20 @@ async function launch({
         return intervals.length;
       },
       setTimeout(fn, ms) {
+        if (ms === 1) {
+          setImmediate(fn);
+          return -1;
+        }
         if (ms === 120) {
           queueMicrotask(fn);
           return -1;
         }
-        scheduled = fn;
         timers.push(ms);
+        scheduled.set(timers.length, fn);
         return timers.length;
       },
-      clearTimeout() {
-        scheduled = undefined;
+      clearTimeout(id) {
+        scheduled.delete(id);
       },
     }),
     TextEncoder,
@@ -467,14 +472,175 @@ async function launch({
     timers,
     intervals,
     async fireTimer() {
-      assert(scheduled);
-      scheduled();
+      const id = Array.from(scheduled.keys()).at(-1);
+      const fn = scheduled.get(id);
+      assert(fn, "expected a live timer");
+      scheduled.delete(id);
+      fn();
       for (let i = 0; i < 100 && plugin.busy; i++)
         await new Promise((resolve) => setTimeout(resolve, 5));
       assert(!plugin.busy);
     },
     clock,
   };
+}
+
+for (const mobile of [false, true]) {
+  test(
+    "plugin activation: fresh enable before host saves list " + mobile,
+    async () => {
+      const v = require("./fake.cjs").vault();
+      const normal = v.adapter.read;
+      let reads = 0;
+      v.adapter.read = async () => {
+        reads++;
+        throw Error("not persisted yet");
+      };
+      const h = await launch({ mobile, existing: v });
+      assert.equal(reads, 0);
+      assert(h.plugin.service?.loaded && !h.plugin.service.s);
+      assert.deepEqual(h.display, []);
+      assert.equal(h.appState.values.size, 1);
+      h.plugin.center();
+      await h.plugin.active.ready;
+      assert.equal(reads, 1);
+      assert(!h.actions.has("开始连接"));
+      assert.equal(h.appState.values.size, 1);
+      assert.equal(h.saved.size, 0);
+      h.plugin.active.close();
+      v.adapter.read = normal;
+      await login(h);
+      assert(h.actions.has("加入远程库"));
+      h.plugin.onunload();
+    },
+  );
+  test(
+    "plugin activation: no actions until the enabled list is valid " + mobile,
+    async () => {
+      const h = await launch({ mobile });
+      const normal = h.v.adapter.read;
+      for (const value of [
+        "{",
+        "{}",
+        "[2]",
+        "[]",
+        '["other"]',
+        JSON.stringify([manifest.id, "baidu-vault-sync"]),
+        JSON.stringify(["qingzhu-netdisk-private-7c41d8", manifest.id]),
+      ]) {
+        h.v.adapter.read = async () => value;
+        h.plugin.center();
+        await h.plugin.active.ready;
+        assert(!h.actions.has("开始连接"));
+        assert.equal(h.appState.values.size, 1);
+        assert.equal(h.api.uploads.length, 0);
+        h.plugin.active.close();
+      }
+      h.v.adapter.read = normal;
+      h.plugin.center();
+      await h.plugin.active.ready;
+      assert(h.actions.has("开始连接"));
+      h.v.adapter.read = async () => "[]";
+      await h.actions.get("开始连接")();
+      assert(!h.actions.has("获取授权码"));
+      assert.equal(h.saved.size, 0);
+      h.plugin.onunload();
+    },
+  );
+  test(
+    "plugin activation: bound restore never accepts a competing writer " +
+      mobile,
+    async () => {
+      const prev = await autoClient();
+      prev.plugin.onunload();
+      const { v, appState, saved, api } = prev;
+      const before = structuredClone(appState.values);
+      const orig = v.adapter.read;
+      for (const ids of [
+        null,
+        "{",
+        '["baidu-vault-sync"]',
+        '["qingzhu-netdisk-private-7c41d8"]',
+      ]) {
+        v.adapter.read = async () => {
+          if (ids === null) throw Error("unreadable");
+          return ids;
+        };
+        const h = await launch({ mobile, existing: v, appState, saved, api });
+        assert(!h.plugin.service);
+        assert.equal(h.intervals.length, 0);
+        assert.equal(h.timers.length, 0);
+        assert.deepEqual(appState.values, before);
+        h.plugin.onunload();
+      }
+      v.adapter.read = async () => "[]";
+      const enabled = await launch({
+        mobile,
+        existing: v,
+        appState,
+        saved,
+        api,
+      });
+      assert(enabled.plugin.service?.loaded);
+      assert.deepEqual(appState.values, before);
+      v.adapter.read = orig;
+      enabled.plugin.center();
+      await enabled.plugin.active.ready;
+      assert(enabled.actions.has("查看同步差异"));
+      enabled.plugin.onunload();
+    },
+  );
+  test(
+    "plugin activation: changed list stops an automatic task before any request " +
+      mobile,
+    async () => {
+      const h = await launch({ mobile, data: { "existing.md": "original" } });
+      await attach(h);
+      await rules(h, [
+        ["新文件上传前确认", false],
+        ["前台自动同步", true],
+      ]);
+      h.plugin.active.close();
+      const { plugin, v } = h;
+      const calls = [];
+      h.api.send = async () => {
+        calls.push(true);
+        throw Error("unexpected request");
+      };
+      v.adapter.read = async () => "[]";
+      const before = plugin.service.s.last;
+      await v.process(v.entries.get("existing.md"), () => "changed");
+      h.events.get("modify")(v.entries.get("existing.md"));
+      await h.fireTimer();
+      assert.equal(calls.length, 0);
+      assert(plugin.service.s.pause);
+      assert.deepEqual(plugin.service.s.last, before);
+      plugin.onunload();
+    },
+  );
+  test(
+    "plugin activation: changed binding during a read never restores a stale vault " +
+      mobile,
+    async () => {
+      const prev = await autoClient();
+      const { v, appState, api, saved } = prev;
+      prev.plugin.onunload();
+      const read = v.adapter.read;
+      v.adapter.read = async (path) => {
+        appState.saveLocalStorage("baidu-vault-sync-binding-v1", null);
+        return read(path);
+      };
+      const next = await launch({ mobile, existing: v, appState, saved, api });
+      assert(!next.plugin.service);
+      assert.equal(next.intervals.length, 0);
+      assert.equal(next.timers.length, 0);
+      assert.equal(
+        appState.loadLocalStorage("baidu-vault-sync-binding-v1"),
+        null,
+      );
+      next.plugin.onunload();
+    },
+  );
 }
 
 test("stale open editor cannot overwrite an external edit", async () => {
@@ -1275,6 +1441,154 @@ async function login(h) {
   await actions.get("检查授权")();
   assert(actions.has("创建远程库"));
 }
+for (const mobile of [true, false]) {
+  test(
+    "remote discovery never opens unrelated vaults or drops a failed selection " +
+      mobile,
+    async () => {
+      const first = await autoClient(false);
+      await first.plugin.quick();
+      const { api } = first;
+      const id = first.plugin.service.s.id;
+      const other = await launch({ api });
+      await attach(other);
+      const otherId = other.plugin.service.s.id;
+      const join = await launch({ api, mobile });
+      await login(join);
+      const send = api.send,
+        reads = [];
+      let blocked = true;
+      api.send = async (req) => {
+        const q = new URL(req.url).searchParams;
+        const dir = q.get("dir") || q.get("path");
+        if (dir && dir.includes("/unified-vaults-v2/")) {
+          reads.push(dir);
+          if (blocked && dir.includes("/" + id + "/"))
+            return { status: 200, json: { errno: 31034 } };
+        }
+        return send(req);
+      };
+      const n = api.uploads.length;
+      await join.actions.get("加入远程库")();
+      const choices = join.dropdowns.get("选择");
+      assert.equal(choices.options.length, 2);
+      assert.equal(reads.length, 0);
+      choices.change(id);
+      await join.actions.get("核对远程库")();
+      assert(!join.plugin.service.s && !join.actions.has("确认加入"));
+      assert(join.display.some((x) => x.includes("31034")));
+      assert.equal(join.plugin.active.title, "加入远程库");
+      blocked = false;
+      await join.actions.get("核对远程库")();
+      assert(join.actions.has("确认加入"));
+      assert(reads.length > 0 && !reads.some((x) => x.includes(otherId)));
+      await join.actions.get("确认加入")();
+      assert.equal(join.plugin.service.s.id, id);
+      assert(!join.plugin.service.s.ready);
+      assert.equal(api.uploads.length, n);
+      for (const h of [first, other, join]) h.plugin.onunload();
+    },
+  );
+}
+for (const mobile of [false, true]) {
+  test(
+    "remote discovery names are optional metadata, not permission to bind " +
+      mobile,
+    async () => {
+      const first = await autoClient(false);
+      await first.plugin.quick();
+      const { api } = first,
+        id = first.plugin.service.s.id;
+      const other = await launch({ api });
+      await attach(other);
+      const peer = other.plugin.service.s.id;
+      const join = await launch({ api, mobile });
+      await login(join);
+      await join.actions.get("加入远程库")();
+      const send = api.send,
+        reads = [];
+      let broken = true;
+      api.send = async (req) => {
+        const q = new URL(req.url).searchParams;
+        const file = q.get("dir") || q.get("path");
+        if (file) {
+          reads.push(file);
+          if (broken && file.includes("/" + peer + "/journal"))
+            return { status: 200, json: { errno: 31034 } };
+        }
+        return send(req);
+      };
+      join.dropdowns.get("选择").change(id);
+      await join.actions.get("读取库名")();
+      assert(join.display.some((x) => x.includes("1 个库未能读取名称")));
+      const opts = () => new Map(join.dropdowns.get("选择").options);
+      assert.equal(opts().get(id), id.slice(0, 8) + " · Demo");
+      assert(opts().get(peer).includes("待核对"));
+      broken = false;
+      await join.actions.get("读取库名")();
+      assert.equal(opts().get(peer), peer.slice(0, 8) + " · Demo");
+      assert.equal(join.dropdowns.get("选择").value, id);
+      assert(reads.length && reads.every((x) => x.includes("/journal")));
+      assert(!join.actions.has("确认加入") && !join.actions.has("读取库名"));
+      const page = [...api.nodes.keys()].find((k) =>
+        k.includes("/" + id + "/pages/"),
+      );
+      assert(page);
+      const record = api.nodes.get(page);
+      api.nodes.delete(page);
+      await join.actions.get("核对远程库")();
+      assert(join.display.some((x) => x.includes("索引缺页")));
+      assert(!join.actions.has("确认加入") && !join.plugin.service.s);
+      api.nodes.set(page, record);
+      await join.actions.get("核对远程库")();
+      assert(join.actions.has("确认加入"));
+      first.plugin.center();
+      await first.plugin.active.ready;
+      await first.actions.get("管理连接")();
+      await first.actions.get("修改名称")();
+      first.fields.at(-1).el.value = "新库名";
+      await first.actions.get("保存名称")();
+      assert.equal(first.plugin.service.s.name, "新库名");
+      await join.actions.get("确认加入")();
+      assert(!join.plugin.service.s);
+      assert(join.display.some((x) => x.includes("其他设备刚刚提交")));
+      join.plugin.active.onHistoryBack();
+      await join.actions.get("核对远程库")();
+      assert(join.display.some((x) => x.includes("新库名")));
+      join.plugin.active.onHistoryBack();
+      assert.equal(opts().get(id), "新库名");
+      assert.equal(join.dropdowns.get("选择").value, id);
+      for (const h of [join, other, first]) h.plugin.onunload();
+    },
+  );
+}
+test("remote discovery: cancel during the first read stops the queue and cannot join", async () => {
+  for (const label of ["核对远程库", "读取库名"]) {
+    const first = await autoClient(false);
+    await first.plugin.quick();
+    const { api } = first;
+    const join = await launch({ api, mobile: true });
+    await login(join);
+    await join.actions.get("加入远程库")();
+    const send = api.send,
+      n = api.uploads.length;
+    let stopped = false;
+    api.send = async (req) => {
+      const q = new URL(req.url).searchParams;
+      if (q.get("path")?.includes("/journal/") && !stopped) {
+        stopped = join.display.some((x) => x.includes("核对远程提交 1 / "));
+        join.buttons.get("停止并关闭").onclick();
+      }
+      return send(req);
+    };
+    await join.actions.get(label)();
+    assert(stopped);
+    assert.equal(join.dialogs.size, 0);
+    assert(!join.plugin.service.s);
+    assert.equal(n, api.uploads.length);
+    for (const h of [join, first]) h.plugin.onunload();
+  }
+});
 async function attach(h, create = true) {
   const { plugin, actions } = h;
   await login(h);
@@ -1316,11 +1630,61 @@ async function rules(h, values) {
     if (k === "前台自动同步" || k === "自动上传") {
       if (h.toggles.get(k).value !== val) await h.actions.get(k)(val);
     }
-  assert(!h.plugin.service.s.ready);
-  await h.actions.get("核对传输范围")();
-  await h.actions.get("确认范围")();
+  if (h.actions.has("确认并启用自动上传")) {
+    assert(!h.plugin.service.s.autoUpload && !h.plugin.service.s.ready);
+    await h.actions.get("确认并启用自动上传")();
+    assert(h.plugin.service.s.ready && h.plugin.service.s.autoUpload);
+  } else if (!h.plugin.service.s.ready) {
+    await h.actions.get("核对传输范围")();
+    await h.actions.get("确认范围")();
+  } else {
+    if (h.plugin.service.s.mode === "sync")
+      assert(values.every(([k]) => k === "前台自动同步"));
+    assert(!h.plugin.service.s.review);
+  }
 }
 for (const mobile of [false, true]) {
+  test(
+    "unbound status reflects connection, never an inferred task " + mobile,
+    async () => {
+      const icon = (h) => (mobile ? h.view.action : h.plugin.status);
+      const check = (h) => {
+        const el = icon(h);
+        assert.equal(el["aria-disabled"], "true");
+        assert.equal(el.dataset.status, "未连接");
+        assert.equal(el["aria-label"], "Penvoryn · 未连接");
+        assert.equal(el.tooltip, el["aria-label"]);
+      };
+      const h = await launch({ mobile });
+      const count = h.api.calls.length;
+      check(h);
+      h.plugin.center();
+      await h.plugin.active.ready;
+      await h.buttons.get("单向传输").onclick();
+      h.plugin.active.close();
+      check(h);
+      h.plugin.onunload();
+      const b = await launch({
+        mobile,
+        appState: h.appState,
+        saved: h.saved,
+        api: h.api,
+      });
+      try {
+        check(b);
+        await b.plugin.quick();
+        assert.equal(b.api.calls.length, count);
+        assert(!b.plugin.active);
+        await attach(b);
+        b.plugin.active.close();
+        assert.equal(b.plugin.service.s.mode, "oneway");
+        assert.equal(icon(b)["aria-disabled"], "false");
+        assert.match(icon(b).tooltip, /手动单向传输.*选择上传或下载/);
+      } finally {
+        b.plugin.onunload();
+      }
+    },
+  );
   test(
     "unique mode before login and through first bind; no mode inside rules or account " +
       mobile,
@@ -1398,12 +1762,13 @@ for (const mobile of [false, true]) {
       assert(!h.dropdowns.has("上传间隔"));
       assert(!h.actions.has("查看同步差异"));
       await h.actions.get("自动上传")(true);
-      assert(!c.s.ready && c.s.autoUpload);
+      assert(!c.s.ready && !c.s.autoUpload);
       assert(!h.dropdowns.has("上传间隔") && !h.actions.has("保存定时"));
       assert(!h.fields.some((f) => f.el.type === "time"));
-      assert.equal(h.api.calls.length, at);
-      await h.actions.get("核对传输范围")();
-      await h.actions.get("确认范围")();
+      assert(h.api.calls.length > at);
+      assert.equal(journalPaths(h).length, 1);
+      await h.actions.get("确认并启用自动上传")();
+      assert(c.s.autoUpload);
       assert(
         c.s.ready && h.actions.has("上传至云端") && h.actions.has("下载至本机"),
       );
@@ -1448,10 +1813,13 @@ for (const mobile of [false, true]) {
     },
   );
   test(
-    "settings: unchanged rules are local no-ops, automation off retains confirmed scope " +
+    "settings: unchanged rules and automation toggles retain confirmed scope " +
       mobile,
     async () => {
-      const h = await launch({ mobile });
+      const h = await launch({
+        mobile,
+        data: { "new.md": "not yet approved" },
+      });
       await attach(h);
       const s = h.plugin.service.s;
       const count = h.api.calls.length;
@@ -1460,13 +1828,28 @@ for (const mobile of [false, true]) {
       assert.equal(h.plugin.service.s, s);
       assert(h.display.includes("规则没有变化。"));
       assert.equal(h.api.calls.length, count);
-      await rules(h, [["前台自动同步", true]]);
+      await h.actions.get("前台自动同步")(true);
       const generation = h.plugin.service.s.generation;
+      assert(h.plugin.service.s.ready && h.plugin.service.s.autoSync);
+      assert.equal(generation, s.generation);
+      assert(!h.actions.has("核对传输范围"));
+      assert(h.actions.has("查看同步差异"));
+      assert.equal(h.api.calls.length, count);
       await h.actions.get("前台自动同步")(false);
       assert(h.plugin.service.s.ready && !h.plugin.service.s.autoSync);
       assert.equal(h.plugin.service.s.generation, generation);
       assert(!h.actions.has("立即同步"));
+      await h.actions.get("前台自动同步")(true);
+      assert(h.plugin.service.s.ready && h.plugin.service.s.autoSync);
+      assert.equal(h.plugin.service.s.generation, generation);
+      assert.equal(h.api.calls.length, count);
+      assert(!h.actions.has("核对传输范围"));
       assert(h.actions.has("查看同步差异"));
+      h.plugin.active.close();
+      await h.fireTimer();
+      assert.equal(h.plugin.service.s.recent.pending, 1);
+      assert.equal(objectWrites(h).length, 0);
+      assert.equal(journalPaths(h).length, 1);
       h.plugin.onunload();
     },
   );
@@ -1518,6 +1901,227 @@ for (const mobile of [false, true]) {
     },
   );
 }
+for (const failure of ["cellular", "unknown", "offline", "after-save"])
+  test(
+    "network admission: no invented manual task for " + failure,
+    async () => {
+      const mobile = failure !== "offline";
+      const h = await launch({ mobile, data: { "a.md": "before" } });
+      h.nav.connection = { type: "wifi" };
+      await attach(h);
+      await rules(h, [
+        ...(mobile ? [["非 Wi-Fi 网络", "wifi"]] : []),
+        ["新文件上传前确认", false],
+      ]);
+      h.plugin.active.close();
+      await h.plugin.quick();
+      const c = h.plugin.service;
+      assert.equal(c.s.last.up, 1);
+      h.view.file = h.v.entries.get("a.md");
+      h.view.text = "local edit";
+      const before = JSON.stringify(c.s);
+      const count = h.api.calls.length;
+      if (failure === "after-save") {
+        const save = h.view.save.bind(h.view);
+        h.view.save = async () => {
+          await save();
+          h.nav.connection.type = "cellular";
+        };
+      } else if (failure === "offline") h.nav.onLine = false;
+      else h.nav.connection.type = failure;
+      await h.plugin.quick();
+      assert.equal(await h.v.read(h.view.file), "local edit");
+      assert.equal(h.api.calls.length, count);
+      assert.equal(c.display(), "等待网络");
+      assert.equal(JSON.stringify(c.s), before);
+      assert(!c.running && !c.loadingError && !c.s.manualResume);
+      assert.equal(journalPaths(h).length, 2);
+      h.nav.onLine = true;
+      h.nav.connection.type = "wifi";
+      h.dom.online();
+      await h.fireTimer();
+      assert.equal(h.api.calls.length, count);
+      await h.plugin.quick();
+      assert.equal(journalPaths(h).length, 3);
+      assert.equal(c.s.last.up, 1);
+      h.plugin.onunload();
+    },
+  );
+
+for (const policy of ["notes", "wifi"])
+  for (const task of ["upload", "download"])
+    test(
+      "network admission: reject stale " + task + " scope " + policy,
+      async () => {
+        const h = await launch({
+          mobile: true,
+          data: { "a.md": "a", "b.png": "b" },
+        });
+        h.nav.connection = { type: "wifi" };
+        await attach(h);
+        await rules(h, [
+          ["传输模式", "oneway"],
+          ["上传附件", true],
+          ["下载附件", true],
+          ["非 Wi-Fi 网络", policy],
+          ["新文件上传前确认", false],
+        ]);
+        const c = h.plugin.service;
+        const { plan } = await c.inspect(task, () => {}, c.check);
+        assert(!plan.notesOnly);
+        const state = JSON.stringify(c.s);
+        const count = h.api.calls.length;
+        h.nav.connection.type = "cellular";
+        await assert.rejects(
+          c.run(task, "manual", () => {}, c.check, plan),
+          /网络已变化|仅 Wi-Fi/,
+        );
+        assert.equal(count, h.api.calls.length);
+        assert.equal(JSON.stringify(c.s), state);
+        assert.equal(c.ledger.base.size, 0);
+        assert.equal(journalPaths(h).length, 1);
+        assert(!c.running && !c.s.manualResume);
+        if (policy === "notes") {
+          const reduced = await c.inspect(task, () => {}, c.check);
+          assert(reduced.plan.notesOnly);
+          const calls = h.api.calls.length;
+          h.nav.connection.type = "wifi";
+          await assert.rejects(
+            c.run(task, "manual", () => {}, c.check, reduced.plan),
+            /网络已变化/,
+          );
+          assert.equal(h.api.calls.length, calls);
+          assert.equal(JSON.stringify(c.s), state);
+        }
+        h.plugin.onunload();
+      },
+    );
+
+for (const mode of ["wifi", "notes"]) {
+  test(
+    "network admission: live policy after saving controls deferred upload " +
+      mode,
+    async () => {
+      const h = await launch({
+        mobile: true,
+        data: { "a.md": "before", "b.png": "image" },
+      });
+      h.nav.connection = { type: "wifi" };
+      await attach(h);
+      await rules(h, [
+        ["传输模式", "oneway"],
+        ["自动上传", true],
+        ["非 Wi-Fi 网络", mode],
+        ["上传附件", true],
+        ["新文件上传前确认", false],
+      ]);
+      h.plugin.active.close();
+      const c = h.plugin.service;
+      const before = h.api.calls.length,
+        recent = c.s.recent;
+      h.view.file = h.v.entries.get("a.md");
+      h.view.text = "saved";
+      const save = h.view.save.bind(h.view);
+      h.view.save = async () => {
+        await save();
+        h.nav.connection.type = "cellular";
+      };
+      await h.fireTimer();
+      assert(!c.s.pause && !c.s.manualResume && !c.s.pending);
+      if (mode === "wifi") {
+        assert.equal(h.api.calls.length, before);
+        assert.equal(c.display(), "等待网络");
+        assert.equal(c.s.recent, recent);
+      } else {
+        assert.equal(c.s.last.up, 1);
+        assert.equal(c.s.recent.deferred, 1);
+        assert(!c.ledger.base.has("b.png"));
+      }
+      const n = h.api.calls.length;
+      h.clock.offset += 61000;
+      await h.plugin.tick();
+      assert.equal(h.api.calls.length, n);
+      h.nav.connection.type = "wifi";
+      h.dom.online();
+      await h.fireTimer();
+      assert.equal(c.ledger.base.size, 2);
+      assert.equal(c.s.recent.failed, 0);
+      assert.equal(c.s.last.up, mode === "wifi" ? 2 : 1);
+      assert.equal(journalPaths(h).length, mode === "wifi" ? 2 : 3);
+      h.plugin.onunload();
+    },
+  );
+}
+
+test("network admission: real save failure keeps manual ownership with automatic sync enabled", async () => {
+  const h = await autoClient(true);
+  const c = h.plugin.service;
+  h.view.file = h.v.entries.get("a.md");
+  h.view.text = "not saved";
+  h.view.fail = true;
+  const n = h.api.calls.length;
+  await assert.rejects(
+    c.run("sync", "manual", () => {}, c.check),
+    /save failed/,
+  );
+  assert.equal(c.s.manualResume, "sync");
+  assert.equal(c.s.recent.failed, 1);
+  h.view.fail = false;
+  await h.fireTimer();
+  assert.equal(h.api.calls.length, n);
+  assert.equal(journalPaths(h).length, 1);
+  await c.run("sync", "manual", () => {}, c.check);
+  assert.equal(journalPaths(h).length, 2);
+  assert(!c.s.manualResume);
+  h.plugin.onunload();
+});
+
+test("network admission: genuine manual failure survives a blocked retry and restart", async () => {
+  const h = await launch({ mobile: true, data: { "a.md": "first" } });
+  h.nav.connection = { type: "wifi" };
+  await attach(h);
+  await rules(h, [
+    ["非 Wi-Fi 网络", "wifi"],
+    ["新文件上传前确认", false],
+  ]);
+  h.plugin.active.close();
+  const send = h.api.send;
+  h.api.send = async (req) => {
+    const result = await send(req);
+    h.nav.connection.type = "cellular";
+    return result;
+  };
+  const c = h.plugin.service;
+  await h.plugin.quick();
+  assert.equal(c.s.manualResume, "sync");
+  assert.equal(c.display(), "待处理");
+  const before = JSON.stringify(c.s);
+  const n = h.api.calls.length;
+  h.api.send = send;
+  h.clock.offset += 10000;
+  await h.plugin.quick();
+  assert.equal(JSON.stringify(c.s), before);
+  assert.equal(h.api.calls.length, n);
+  h.plugin.onunload();
+  const b = await launch({
+    mobile: true,
+    existing: h.v,
+    api: h.api,
+    appState: h.appState,
+    saved: h.saved,
+  });
+  b.nav.connection = { type: "wifi" };
+  b.dom.online();
+  await b.fireTimer();
+  assert.equal(h.api.calls.length, n);
+  assert.equal(b.plugin.service.s.manualResume, "sync");
+  assert.equal(journalPaths(b).length, 1);
+  await b.plugin.quick();
+  assert.equal(journalPaths(b).length, 2);
+  assert(!b.plugin.service.s.manualResume);
+  b.plugin.onunload();
+});
+
 test("two packaged clients, switch to one-way, network policy, download, auto upload, no reverse transfer", async () => {
   const desktop = await launch({ data: { "a.md": "alpha", "a.svg": "svg" } });
   await attach(desktop);
@@ -3063,7 +3667,7 @@ for (const mobile of [false, true]) {
       assert.equal(c.s.last.removed, 1);
       const last = c.s.last.at;
       h.plugin.active.close();
-      h.plugin.center("a.md");
+      h.plugin.center({ history: "a.md" });
       await h.plugin.active.ready;
       await h.actions.get("查看云端版本")();
       await h.actions.get("对照")();
@@ -3189,11 +3793,25 @@ for (const mobile of [false, true]) {
         assert(paused && plugin.busy);
         const count = api.calls.length;
         h.actions.clear();
-        plugin.center(choice === "history" ? "a.md" : undefined);
+        if (choice === "history") {
+          let open;
+          const item = {
+            setTitle: () => item,
+            setIcon: () => item,
+            onClick: (cb) => (open = cb),
+          };
+          h.events.get("file-menu")(
+            { addItem: (add) => add(item) },
+            new h.host.TFile("a.md"),
+          );
+          open();
+        } else plugin.center();
         let view = plugin.active;
         try {
           assert(view);
           assert(h.display.some((line) => line.includes("正在检查")));
+          assert(h.display.some((line) => line.includes("传输规则（只读）")));
+          assert(h.buttons.get("同步").disabled);
           assert(!h.actions.has("传输规则"));
           assert(!h.actions.has("立即同步"));
           plugin.center();
@@ -3234,6 +3852,10 @@ for (const mobile of [false, true]) {
           assert.equal(h.dialogs.size, 1);
           assert.equal(plugin.active, view);
           if (choice === "history") {
+            // Opening the observer now resolves immediately. The requested
+            // history view follows asynchronously when the task releases it.
+            for (let i = 0; i < 100 && view.title !== "版本历史"; i++)
+              await new Promise((resolve) => setImmediate(resolve));
             assert.equal(view.title, "版本历史");
             view.onHistoryBack();
           }
@@ -3250,6 +3872,84 @@ for (const mobile of [false, true]) {
     );
   }
 }
+
+for (const mobile of [false, true]) {
+  test(
+    "center navigation: direction shortcut is consumed once " + mobile,
+    async () => {
+      const h = await launch({ mobile });
+      await attach(h);
+      await rules(h, [["传输模式", "oneway"]]);
+      const p = h.plugin;
+      p.active.close();
+      await p.quick();
+      const view = p.active;
+      await view.ready;
+      assert.equal(view.title, "单向传输");
+      view.onHistoryBack();
+      const title = view.title,
+        count = journalPaths(h).length;
+      assert(h.actions.has("传输规则"));
+      await h.buttons.get("同步").onclick();
+      await h.buttons.get("单向传输").onclick();
+      await h.actions.get("自动上传")(true);
+      assert(!p.service.s.autoUpload);
+      await h.actions.get("确认并启用自动上传")();
+      await h.fireTimer();
+      assert.equal(view.title, title);
+      assert(h.actions.has("传输规则"));
+      assert(!h.buttons.has("返回上一级"));
+      assert(h.toggles.get("自动上传").value);
+      assert.equal(journalPaths(h).length, count);
+      view.onHistoryBack();
+      assert(!p.active);
+      p.onunload();
+    },
+  );
+  test(
+    "center navigation: keep actual toggle until scope is approved " + mobile,
+    async () => {
+      const h = await launch({ mobile });
+      await attach(h);
+      await h.buttons.get("单向传输").onclick();
+      const toggle = h.toggles.get("自动上传");
+      const preview = h.actions.get("自动上传")(true);
+      const pending = toggle.value;
+      await preview;
+      assert.equal(pending, false);
+      assert(h.actions.has("确认并启用自动上传"));
+      h.plugin.active.onHistoryBack();
+      assert(!h.toggles.get("自动上传").value);
+      assert(!h.plugin.service.s.ready);
+      assert.equal(journalPaths(h).length, 1);
+      h.plugin.onunload();
+    },
+  );
+}
+test("center navigation: recovery point hint belongs to an actionable upload", async () => {
+  const h = await launch({ data: { "a.md": "first" } });
+  await attach(h);
+  await rules(h, [
+    ["传输模式", "oneway"],
+    ["上传附件", true],
+    ["下载附件", true],
+    ["完整性核对设备", true],
+    ["新文件上传前确认", false],
+  ]);
+  const hint = () => h.display.some((line) => line.includes("当日恢复点"));
+  await h.buttons.get("同步").onclick();
+  await h.buttons.get("单向传输").onclick();
+  await h.actions.get("核对传输范围")();
+  assert(!hint());
+  await h.actions.get("确认范围")();
+  await h.actions.get("上传至云端")();
+  assert(hint());
+  await h.actions.get("确认上传")();
+  await h.actions.get("上传至云端")();
+  assert(!hint());
+  assert(!h.actions.has("确认上传"));
+  h.plugin.onunload();
+});
 
 test("one-way: no periodic upload hook, even while a change is waiting", async () => {
   const h = await oneWayClient();
@@ -3831,3 +4531,1247 @@ for (const mobile of [false, true])
       },
     );
   }
+
+function troubleReading(h, fault, max = 2) {
+  const original = h.api.send;
+  const state = { reads: 0 };
+  h.api.send = async (req) => {
+    const u = new URL(req.url);
+    const result = await original(req);
+    if (
+      u.pathname !== "/download" ||
+      !u.searchParams.get("path")?.includes("/objects/")
+    )
+      return result;
+    if (++state.reads > max) return result;
+    if (fault === "short")
+      return { ...result, arrayBuffer: result.arrayBuffer.slice(0, -1) };
+    if (fault === "corrupt") {
+      const data = result.arrayBuffer.slice(0);
+      new Uint8Array(data)[0] ^= 1;
+      return { ...result, arrayBuffer: data };
+    }
+    return { ...result, status: fault };
+  };
+  return state;
+}
+const objectWrites = (h) =>
+  h.api.uploads.filter((path) => path.includes("/objects/"));
+async function interruptedUpload(mobile, data = { "a.md": "initial" }) {
+  const h = await launch({ mobile, data });
+  await attach(h);
+  await rules(h, [
+    ["传输模式", "oneway"],
+    ["自动上传", true],
+  ]);
+  const fault = troubleReading(h, "short");
+  await h.actions.get("上传至云端")();
+  await h.actions.get("确认本轮新文件")();
+  const s = h.plugin.service.s;
+  assert.equal(fault.reads, 2);
+  assert.equal(objectWrites(h).length, 1);
+  assert(s.pause && s.manualResume === "upload" && s.inFlight === "manual");
+  assert(s.ready && !s.pending && !s.last && s.recent.failed === 1);
+  assert(s.upload.checking && s.upload.verified === 0);
+  assert.equal(journalPaths(h).length, 1);
+  h.plugin.active.close();
+  return h;
+}
+function seedOtherWrites(h, count) {
+  const root = objectWrites(h)[0].split("/objects/")[0] + "/objects/";
+  const names = [];
+  for (let i = 0; i < count; i++) {
+    const data = new TextEncoder().encode("independent writer " + i);
+    const id = require("node:crypto")
+      .createHash("sha256")
+      .update(data)
+      .digest("hex");
+    const dir = root + id.slice(0, 2);
+    if (!h.api.nodes.has(dir)) h.api.add(dir);
+    const name = dir + "/" + id + ".bin";
+    h.api.add(name, data.buffer);
+    names.push(name);
+  }
+  return names;
+}
+
+for (const mobile of [false, true]) {
+  for (const kind of ["identical", "edited", "legacy"])
+    test(
+      "upload lifecycle: resume across restart and unrelated staging: " +
+        kind +
+        "/" +
+        mobile,
+      async () => {
+        const h = await interruptedUpload(mobile);
+        const foreign = seedOtherWrites(h, 257);
+        h.plugin.onunload();
+        const { api, appState, saved } = h;
+        const key = "baidu-vault-sync-binding-v1";
+        if (kind === "legacy") {
+          const savedState = appState.loadLocalStorage(key);
+          delete savedState.upload;
+          savedState.maintenance = true;
+          appState.saveLocalStorage(key, savedState);
+        }
+        const b = await launch({ api, appState, saved, existing: h.v, mobile });
+        const count = api.uploads.length;
+        if (kind === "edited") await editNote(b, "a.md", "new draft");
+        b.clock.offset += 100000;
+        if (b.plugin.timer !== undefined) await b.fireTimer();
+        assert.equal(api.uploads.length, count);
+        b.plugin.center();
+        await b.plugin.active.ready;
+        assert(!b.actions.has("核对传输范围") && !b.actions.has("重新核验"));
+        if (kind !== "legacy")
+          assert.match(b.display.join(" "), /待核验 .*尚未提交/);
+        await b.actions.get("继续上传")();
+        if (kind === "edited") {
+          assert.equal(api.uploads.length, count);
+          await b.actions.get("确认本轮新文件")();
+        }
+        const c = b.plugin.service;
+        assert(
+          !c.s.upload &&
+            !c.s.attempt &&
+            !c.s.manualResume &&
+            !c.s.pending &&
+            !c.s.pause,
+        );
+        assert(c.s.autoUpload && c.s.ready);
+        assert.equal(c.s.last.up, 1);
+        assert.equal(
+          c.ledger.base.get("a.md").hash,
+          require("node:crypto")
+            .createHash("sha256")
+            .update(kind === "edited" ? "new draft" : "initial")
+            .digest("hex"),
+        );
+        assert.equal(objectWrites(b).length, kind === "edited" ? 2 : 1);
+        assert.equal(journalPaths(b).length, 2);
+        assert(foreign.every((k) => api.nodes.has(k)));
+        b.plugin.onunload();
+      },
+    );
+}
+
+for (const mobile of [true, false]) {
+  test(
+    "upload lifecycle: unreadable is neither missing nor a completed request " +
+      mobile,
+    async () => {
+      const data = Object.fromEntries(
+        Array.from({ length: 16 }, (_, i) => ["n" + i + ".md", "seed"]),
+      );
+      const h = await oneWayClient(mobile, data);
+      await h.fireTimer();
+      const c = h.plugin.service;
+      assert.equal(c.s.last.up, 16);
+      const files = [...Object.keys(data)];
+      for (const [i, path] of files.entries()) {
+        await editNote(h, path, "new" + i);
+        if (i < 13) h.v.entries.get(path).stat.size++;
+      }
+      h.clock.offset += 60001;
+      await h.fireTimer();
+      assert.equal(c.s.last.up, 3);
+      assert.equal(c.s.recent.pending, 13);
+      assert.equal(c.s.recent.removed, 0);
+      const { plan } = await c.inspect("upload", () => {}, c.check);
+      const pending = plan.rows.filter((r) => r.kind === "check");
+      assert.equal(pending.length, 13);
+      assert(pending.every((r) => r.unstable && !r.detail.includes("缺失")));
+      for (const path of files.slice(0, 13)) h.v.entries.get(path).stat.size--;
+      h.clock.offset += 10001;
+      await h.fireTimer();
+      assert.equal(c.s.last.up, 13);
+      assert.equal(c.s.recent.pending, 0);
+      assert(!h.plugin.uploadRequest && !c.s.pause);
+      assert.equal(journalPaths(h).length, 4);
+      h.plugin.onunload();
+    },
+  );
+  test(
+    "upload lifecycle: approved rule save + automatic enable, never authorize additions by default " +
+      mobile,
+    async () => {
+      const h = await launch({ mobile, data: { "a.md": "draft" } });
+      await attach(h);
+      await h.buttons.get("单向传输").onclick();
+      await h.actions.get("自动上传")(true);
+      assert(h.actions.has("确认并启用自动上传"));
+      h.plugin.active.onHistoryBack();
+      assert(!h.plugin.service.s.ready && !h.plugin.service.s.autoUpload);
+      await h.actions.get("自动上传")(true);
+      await h.actions.get("确认并启用自动上传")();
+      const generation = h.plugin.service.s.generation;
+      await h.actions.get("自动上传")(false);
+      await h.actions.get("自动上传")(true);
+      assert.equal(h.plugin.service.s.generation, generation);
+      assert(!h.actions.has("核对传输范围"));
+      h.plugin.active.close();
+      await h.fireTimer();
+      assert.equal(h.plugin.service.s.recent.pending, 1);
+      assert(!h.plugin.service.s.last);
+      h.plugin.center();
+      await h.plugin.active.ready;
+      await h.actions.get("传输规则")();
+      await h.actions.get("新文件上传前确认")(false);
+      await h.actions.get("保存规则")();
+      await h.actions.get("确认保存")();
+      assert(
+        h.plugin.service.s.ready &&
+          h.plugin.service.s.autoUpload &&
+          !h.plugin.service.s.confirmNew,
+      );
+      assert(!h.actions.has("核对传输范围"));
+      h.plugin.active.close();
+      await h.fireTimer();
+      assert.equal(h.plugin.service.s.last.up, 1);
+      h.plugin.onunload();
+    },
+  );
+}
+
+for (const mobile of [false, true]) {
+  test(
+    "direct 404 in automatic sync verifies the same write, no second upload " +
+      mobile,
+    async () => {
+      const h = await launch({ mobile, data: { "a.md": "first" } });
+      await attach(h);
+      await rules(h, [
+        ["新文件上传前确认", false],
+        ["前台自动同步", true],
+      ]);
+      h.plugin.active.close();
+      const c = h.plugin.service;
+      const fault = troubleReading(h, 404, 1);
+      await h.fireTimer();
+      assert.equal(fault.reads, 2);
+      assert.equal(objectWrites(h).length, 1);
+      assert.equal(journalPaths(h).length, 2);
+      assert.equal(c.s.last.up, 1);
+      assert(!c.s.pause && !c.s.pending && !c.s.recent.failed);
+      h.plugin.onunload();
+    },
+  );
+  test(
+    "direct 404 twice retains unverified upload without automatic replays " +
+      mobile,
+    async () => {
+      const h = await oneWayClient(mobile);
+      const c = h.plugin.service;
+      const fault = troubleReading(h, 404);
+      await h.fireTimer();
+      assert.equal(fault.reads, 2);
+      assert.equal(c.s.recent.failed, 1);
+      assert(c.s.pause.includes("404") && !c.s.last && !c.s.pending);
+      assert(!c.s.pause.includes("http") && !c.s.pause.includes("fake-access"));
+      assert.equal(c.s.upload.verified, 0);
+      assert.equal(c.ledger.base.size, 0);
+      assert.equal(c.retryAt, 0);
+      assert.equal(h.plugin.timer, undefined);
+      const before = h.api.calls.length;
+      h.clock.offset += 61000;
+      h.dom.online();
+      await h.fireTimer();
+      assert.equal(h.api.calls.length, before);
+      assert.equal(objectWrites(h).length, 1);
+      assert.equal(journalPaths(h).length, 1);
+      assert.equal(fault.reads, 2);
+      h.plugin.onunload();
+    },
+  );
+}
+for (const mobile of [false, true])
+  for (const misses of [1, 2])
+    test(
+      "empty metadata on automatic upload: " + mobile + " / " + misses,
+      async () => {
+        const h = await oneWayClient(mobile, { "a.md": "x".repeat(135) });
+        const c = h.plugin.service,
+          send = h.api.send,
+          ids = [];
+        h.api.send = async (req) => {
+          const res = await send(req);
+          const q = new URL(req.url).searchParams;
+          if (
+            q.get("method") === "filemetas" &&
+            res.json.list[0].path.includes("/objects/")
+          ) {
+            ids.push(q.get("fsids"));
+            if (ids.length <= misses)
+              return { ...res, json: { errno: 0, list: [] } };
+          }
+          return res;
+        };
+        await h.fireTimer();
+        assert.equal(ids.length, 2);
+        assert.equal(new Set(ids).size, 1);
+        assert.equal(objectWrites(h).length, 1);
+        if (misses === 2) {
+          assert.match(c.s.pause, /文件信息/);
+          assert(!c.s.last && !c.s.pending);
+          assert.equal(c.s.upload.checking, 135);
+          assert.equal(c.s.upload.verified, 0);
+          assert.equal(journalPaths(h).length, 1);
+          const before = h.api.calls.length;
+          h.clock.offset += 61000;
+          h.dom.online();
+          await h.fireTimer();
+          assert.equal(h.api.calls.length, before);
+          h.plugin.center();
+          await h.plugin.active.ready;
+          await h.actions.get("重新核验")();
+          h.plugin.active.close();
+          await h.fireTimer();
+        }
+        assert.equal(journalPaths(h).length, 2);
+        assert.equal(c.s.last?.up, 1);
+        assert(!c.s.pause && !c.s.pending && !c.s.upload);
+        assert.equal(objectWrites(h).length, 1);
+        h.plugin.onunload();
+      },
+    );
+
+async function uncertainAuto(h) {
+  const { api, plugin } = h;
+  const send = api.send;
+  let blocked = 0;
+  api.send = async (req) => {
+    const res = await send(req);
+    if (
+      new URL(req.url).searchParams.get("method") === "filemetas" &&
+      res.json.list[0].path.includes("/journal/") &&
+      journalPaths(h).length === 2 &&
+      blocked < 2
+    ) {
+      blocked++;
+      return { ...res, json: { errno: 0, list: [] } };
+    }
+    return res;
+  };
+  await h.fireTimer();
+  api.send = send;
+  const s = plugin.service.s;
+  assert.equal(blocked, 2);
+  assert(s.pause && !s.last && s.pending?.origin === "automatic");
+  assert.equal(s.inFlight, "automatic");
+  return s.pending.id;
+}
+
+for (const mobile of [false, true])
+  for (const edit of [false, true])
+    test(
+      "recheck of a paused automatic journal retains the approved scope: " +
+        mobile +
+        "/" +
+        edit,
+      async () => {
+        const a = await oneWayClient(mobile);
+        const id = await uncertainAuto(a);
+        const { api, saved, appState, v } = a;
+        const gen = a.plugin.service.s.generation;
+        const before = api.uploads.length;
+        if (edit) await editNote(a, "a.md", "two");
+        a.plugin.onunload();
+        const h = await launch({ mobile, api, saved, appState, existing: v });
+        const c = h.plugin.service;
+        h.clock.offset += 65000;
+        await h.fireTimer();
+        assert.equal(c.s.pending.id, id);
+        assert(c.s.pause && !c.s.last);
+        h.plugin.center();
+        await h.plugin.active.ready;
+        await h.actions.get("重新核验")();
+        assert.equal(api.uploads.length, before);
+        assert(!c.s.pending && !c.s.pause && !c.s.inFlight && !c.s.upload);
+        assert(c.ledger.seen.has(id));
+        assert.equal(c.s.last.origin, "automatic");
+        assert.equal(c.s.generation, gen);
+        assert(c.s.ready && !c.s.review && c.s.autoUpload);
+        assert(!h.actions.has("核对传输范围"));
+        h.plugin.active.close();
+        await h.fireTimer();
+        assert.equal(journalPaths(h).length, edit ? 3 : 2);
+        assert.equal(objectWrites(h).length, edit ? 2 : 1);
+        assert.equal(
+          c.ledger.base.get("a.md").hash,
+          require("node:crypto")
+            .createHash("sha256")
+            .update(edit ? "two" : "one")
+            .digest("hex"),
+        );
+        h.plugin.onunload();
+      },
+    );
+
+test("recheck of a paused automatic journal keeps the matching point only once", async () => {
+  const a = await pointClient();
+  await uncertainAuto(a);
+  const h = await reopenPointClient(a, 65000);
+  const c = h.plugin.service;
+  assert(c.s.pause && c.s.pending);
+  assert.equal(c.ledger.checkpoints.size, 0);
+  h.plugin.center();
+  await h.plugin.active.ready;
+  await h.actions.get("重新核验")();
+  assert(c.s.pointCommit && c.s.ready);
+  h.plugin.active.close();
+  await h.fireTimer();
+  assert.equal(c.ledger.checkpoints.size, 1);
+  assert.equal(journalPaths(h).length, 2);
+  const before = h.api.uploads.length;
+  const b = await reopenPointClient(h, 86400000);
+  assert.equal(b.api.uploads.length, before);
+  b.plugin.onunload();
+});
+
+for (const obstacle of [
+  "missing",
+  "newer",
+  "count",
+  "owner",
+  "disabled",
+  "unapproved",
+  "receipt",
+  "manual",
+])
+  test(
+    "recheck of a paused automatic journal cannot bypass " + obstacle,
+    async () => {
+      const h = await oneWayClient();
+      const id = await uncertainAuto(h);
+      const c = h.plugin.service,
+        s = c.s;
+      if (obstacle === "missing") {
+        const key = journalPaths(h).find((p) => p.includes(id));
+        assert(h.api.nodes.delete(key));
+      } else if (obstacle === "newer") {
+        const other = await launch({ api: h.api, mobile: true });
+        await attach(other, false);
+        await manualSync(other);
+        await editNote(other, "a.md", "peer");
+        await manualSync(other);
+        assert.equal(journalPaths(h).length, 3);
+        other.plugin.onunload();
+      } else if (obstacle === "count") s.upload.items++;
+      else if (obstacle === "owner") s.inFlight = "manual";
+      else if (obstacle === "disabled") s.autoUpload = false;
+      else if (obstacle === "unapproved") s.ready = false;
+      else if (obstacle === "receipt") s.pending.receipt = undefined;
+      else s.manualResume = "download";
+      const before = h.api.uploads.length;
+      await c.recheck(c.check);
+      assert(!s.ready && s.review && !s.pointCommit);
+      if (obstacle === "missing") assert(s.retryJournal && !s.last);
+      if (obstacle === "newer") assert.equal(s.recent.pending, 1);
+      if (obstacle === "manual") assert.equal(s.manualResume, "download");
+      h.dom.online();
+      if (h.plugin.timer !== undefined) await h.fireTimer();
+      assert.equal(h.api.uploads.length, before);
+      h.plugin.onunload();
+    },
+  );
+
+for (const kind of ["direct 404", "empty metadata"])
+  for (const failures of [1, 2])
+    test(
+      kind +
+        " during manual journal verification keeps a single receipt: " +
+        failures,
+      async () => {
+        const h = await launch({ mobile: true, data: { "first.md": "hello" } });
+        await attach(h);
+        await rules(h, [
+          ["传输模式", "oneway"],
+          ["自动上传", true],
+        ]);
+        await h.actions.get("上传至云端")();
+        const { api, plugin } = h;
+        const send = api.send;
+        let blocked = 0;
+        api.send = async (req) => {
+          const res = await send(req);
+          const u = new URL(req.url);
+          if (
+            (kind === "direct 404"
+              ? u.pathname === "/download" &&
+                u.searchParams.get("path")?.includes("/journal/")
+              : u.searchParams.get("method") === "filemetas" &&
+                res.json.list[0].path.includes("/journal/")) &&
+            journalPaths(h).length === 2 &&
+            blocked < failures
+          ) {
+            blocked++;
+            return kind === "direct 404"
+              ? { ...res, status: 404 }
+              : { ...res, json: { errno: 0, list: [] } };
+          }
+          return res;
+        };
+        await h.actions.get("确认本轮新文件")();
+        const c = plugin.service;
+        assert.equal(blocked, failures);
+        assert.equal(journalPaths(h).length, 2);
+        assert.equal(objectWrites(h).length, 1);
+        if (failures === 2) {
+          assert(c.s.pending?.kind === "journal" && c.s.pause && !c.s.last);
+          const receipt = c.s.pending.id;
+          const writes = [...api.uploads];
+          plugin.active.close();
+          h.dom.online();
+          await h.fireTimer();
+          assert.equal(c.s.pending.id, receipt);
+          plugin.center();
+          await plugin.active.ready;
+          await h.actions.get("重新核验")();
+          assert.deepEqual(api.uploads, writes);
+          assert(c.ledger.seen.has(receipt));
+        }
+        assert.equal(c.s.last?.up, 1);
+        assert(
+          !c.s.pending && !c.s.pause && !c.s.inFlight && !c.s.manualResume,
+        );
+        assert.equal(objectWrites(h).length, 1);
+        assert.equal(journalPaths(h).length, 2);
+        plugin.onunload();
+      },
+    );
+for (const fault of ["short", 503, 500, 404, 403, 429, "corrupt"]) {
+  test(
+    "upload lifecycle: distinguish short reads, denial, backoff and corruption " +
+      fault,
+    async () => {
+      const h = await oneWayClient(false, { "one.md": "abc" });
+      const c = h.plugin.service;
+      const interrupted = troubleReading(h, fault, 1);
+      await h.fireTimer();
+      assert.equal(objectWrites(h).length, 1);
+      if (fault === "corrupt" || fault === 403) {
+        assert.equal(interrupted.reads, 1);
+        assert(c.s.pause && !c.s.last && !c.s.pending);
+        assert.equal(journalPaths(h).length, 1);
+        assert(!c.ledger.base.has("one.md"));
+        assert.equal(c.retryAt, 0);
+        assert(
+          !c.s.pause.includes("http") && !c.s.pause.includes("fake-access"),
+        );
+      } else {
+        if (fault === 429) {
+          assert(!c.s.pause && c.retryAt > Date.now() + 50000 && !c.s.last);
+          assert.equal(interrupted.reads, 1);
+          h.clock.offset += 61000;
+          await h.fireTimer();
+        }
+        assert.equal(interrupted.reads, 2);
+        assert.equal(objectWrites(h).length, 1);
+        assert.equal(journalPaths(h).length, 2);
+        assert.equal(c.s.last.up, 1);
+        assert(!c.s.pause && !c.s.upload);
+      }
+      h.plugin.onunload();
+    },
+  );
+}
+test("upload lifecycle: repeated short read is a bounded retry, not an accepted transfer", async () => {
+  const h = await oneWayClient();
+  const fault = troubleReading(h, "short", 2);
+  const c = h.plugin.service;
+  await h.fireTimer();
+  assert.equal(fault.reads, 2);
+  assert(!c.s.pause && !c.s.pending && !c.s.last && c.retryAt > Date.now());
+  assert.equal(journalPaths(h).length, 1);
+  assert.equal(c.s.upload.checking, 3);
+  h.clock.offset += 11000;
+  await h.fireTimer();
+  assert.equal(fault.reads, 3);
+  assert.equal(objectWrites(h).length, 1);
+  assert.equal(journalPaths(h).length, 2);
+  assert.equal(c.s.last.up, 1);
+  assert(!c.s.upload && !c.s.pause);
+  h.plugin.onunload();
+});
+
+for (const mobile of [false, true])
+  test(
+    "upload lifecycle: homepage is an observer, settings remain exclusive " +
+      mobile,
+    async () => {
+      const h = await oneWayClient(mobile);
+      const { plugin, api } = h;
+      plugin.center();
+      await plugin.active.ready;
+      await h.actions.get("传输规则")();
+      const before = api.calls.length;
+      await h.fireTimer();
+      assert.equal(api.calls.length, before);
+      plugin.active.onHistoryBack();
+      const stale = h.actions.get("上传至云端");
+      let release,
+        entered = false;
+      const wait = new Promise((resolve) => {
+        release = resolve;
+      });
+      const original = api.send;
+      api.send = async (req) => {
+        const u = new URL(req.url);
+        if (
+          !entered &&
+          u.pathname === "/download" &&
+          u.searchParams.get("path")?.includes("/objects/")
+        ) {
+          entered = true;
+          await wait;
+        }
+        return original(req);
+      };
+      const running = h.fireTimer();
+      try {
+        for (let i = 0; i < 100 && !entered; i++)
+          await new Promise((resolve) => setImmediate(resolve));
+        assert(entered && plugin.busy && plugin.active);
+        assert.match(h.display.join(" "), /核验数据块.*待核验/);
+        assert(
+          h.toggles.get("自动上传").disabled && h.buttons.get("同步").disabled,
+        );
+        await stale();
+        plugin.active.close();
+        assert(!plugin.active && plugin.busy);
+        plugin.center();
+        await plugin.active.ready;
+        assert.match(h.display.join(" "), /待核验 .*尚未提交/);
+        assert.equal(objectWrites(h).length, 1);
+      } finally {
+        release();
+        await running;
+      }
+      assert.equal(journalPaths(h).length, 2);
+      assert.equal(plugin.service.s.last.up, 1);
+      assert(!plugin.uploadRequest);
+      assert(h.actions.has("传输规则"));
+      plugin.onunload();
+    },
+  );
+
+for (const mobile of [false, true])
+  test(
+    "upload lifecycle: stagger hash audits after expiry and re-read after suspension " +
+      mobile,
+    async () => {
+      const h = await oneWayClient(
+        mobile,
+        Object.fromEntries(
+          Array.from({ length: 128 }, (_, i) => ["note" + i + ".md", "abc"]),
+        ),
+      );
+      await h.fireTimer();
+      const seen = new Set(),
+        read = h.v.readBinary;
+      h.v.readBinary = async (f) => {
+        seen.add(f.path);
+        return read(f);
+      };
+      const late = h.v.entries.get("note90.md");
+      const time = late.stat.mtime;
+      await h.v.process(late, () => "xyz");
+      late.stat.mtime = time;
+      h.clock.offset += 17 * 60000;
+      const original = h.plugin.service.ledger.base.get("note90.md").hash;
+      for (let i = 0; i < 16; i++) {
+        seen.clear();
+        await editNote(h, "note0.md", "new" + i);
+        h.clock.offset += 60001;
+        await h.fireTimer();
+        assert(
+          seen.has("note0.md") && seen.size <= 9,
+          "unexpected body reads " + seen.size,
+        );
+        if (h.plugin.service.ledger.base.get("note90.md").hash !== original)
+          break;
+      }
+      assert.notEqual(
+        h.plugin.service.ledger.base.get("note90.md").hash,
+        original,
+      );
+      h.dom.document.hidden = true;
+      h.dom.document.visibilitychange();
+      h.dom.document.hidden = false;
+      h.dom.document.visibilitychange();
+      seen.clear();
+      await editNote(h, "note1.md", "new after wake");
+      h.clock.offset += 60001;
+      await h.fireTimer();
+      assert.equal(seen.size, 128);
+      assert.equal(h.plugin.service.s.last.up, 1);
+      h.plugin.onunload();
+    },
+  );
+
+async function packedInterruption(mobile) {
+  const h = await launch({
+    mobile,
+    data: { "a.md": "alpha", "b.md": "bravo" },
+  });
+  await attach(h);
+  await rules(h, [["传输模式", "oneway"]]);
+  const { api } = h;
+  const original = api.send;
+  let hit = false;
+  api.send = async (req) => {
+    const u = new URL(req.url);
+    if (
+      u.searchParams.get("method") === "precreate" &&
+      new URLSearchParams(req.body).get("path").includes("/pages/")
+    ) {
+      hit = true;
+      throw Error("before index");
+    }
+    return original(req);
+  };
+  await h.actions.get("上传至云端")();
+  await h.actions.get("确认本轮新文件")();
+  const s = h.plugin.service.s;
+  assert(hit && s.inFlight === "manual" && s.pause && !s.last && !s.pending);
+  assert.equal(s.upload.blocks, 1);
+  assert.equal(s.upload.verified, 10);
+  assert.equal(journalPaths(h).length, 1);
+  api.send = original;
+  h.plugin.onunload();
+  return h;
+}
+for (const variant of [
+  "reuse",
+  "missing",
+  "corrupt hint",
+  "different scope",
+  "corrupt body",
+])
+  test("upload lifecycle: verified pack after restart " + variant, async () => {
+    const h = await packedInterruption(false);
+    const { api, appState, saved } = h;
+    const slot = "penvoryn-upload-slices-v1";
+    const hint = appState.loadLocalStorage(slot);
+    assert(hint && hint[2].length <= 512 * 1024);
+    assert(!/alpha|bravo|\.md|\/apps|fake-access/.test(JSON.stringify(hint)));
+    const original = objectWrites(h)[0];
+    if (variant === "missing") api.nodes.delete(original);
+    if (variant === "corrupt hint")
+      appState.saveLocalStorage(slot, [hint[0], hint[1], "[]"]);
+    if (variant === "different scope")
+      appState.saveLocalStorage(slot, ["f".repeat(64), hint[1], hint[2]]);
+    if (variant === "corrupt body")
+      new Uint8Array(api.nodes.get(original).data)[0] ^= 1;
+    const b = await launch({
+      mobile: false,
+      api,
+      appState,
+      saved,
+      existing: h.v,
+    });
+    await editNote(b, "b.md", "delta");
+    b.plugin.center();
+    await b.plugin.active.ready;
+    await b.actions.get("继续上传")();
+    assert.equal(objectWrites(b).length, 1);
+    await b.actions.get("确认本轮新文件")();
+    const c = b.plugin.service;
+    if (variant === "corrupt body") {
+      assert(c.s.pause && !c.s.last && !c.ledger.base.has("a.md"));
+      assert.equal(journalPaths(b).length, 1);
+    } else {
+      assert.equal(c.s.last?.up, 2);
+      assert.equal(journalPaths(b).length, 2);
+      const actual = new TextDecoder().decode(
+        api.nodes.get(objectWrites(b)[1]).data,
+      );
+      assert.equal(actual, variant === "reuse" ? "delta" : "alphadelta");
+      assert(!appState.loadLocalStorage(slot));
+      const peer = await launch({ mobile: true, api });
+      await attach(peer, false);
+      await manualSync(peer);
+      assert.equal(await peer.v.read(peer.v.entries.get("a.md")), "alpha");
+      assert.equal(await peer.v.read(peer.v.entries.get("b.md")), "delta");
+      peer.plugin.onunload();
+    }
+    b.plugin.onunload();
+  });
+
+test("upload lifecycle: a receipt that does not fit must not claim the next slot", async () => {
+  const h = await oneWayClient();
+  const { api, plugin } = h,
+    c = plugin.service;
+  const saved = api.quota.total;
+  api.quota.total = api.quota.used + 400;
+  await h.fireTimer();
+  assert.equal(objectWrites(h).length, 1);
+  assert(!api.uploads.some((x) => x.includes("/sequence/")));
+  assert.equal(journalPaths(h).length, 1);
+  assert(c.s.pause.includes("空间") && !c.s.pending && !c.s.last);
+  api.quota.total = saved;
+  plugin.center();
+  await plugin.active.ready;
+  await h.actions.get("重新核验")();
+  assert(c.s.ready && c.s.autoUpload && !c.s.pause);
+  await h.fireTimer();
+  assert.equal(objectWrites(h).length, 1);
+  assert.equal(journalPaths(h).length, 2);
+  plugin.onunload();
+});
+test("upload lifecycle: a staged object costs no additional storage when adopted", async () => {
+  const h = await interruptedUpload(false, { "a.md": "f".repeat(256 * 1024) });
+  h.api.quota.total = h.api.quota.used + 16384;
+  h.plugin.center();
+  await h.plugin.active.ready;
+  await h.actions.get("继续上传")();
+  assert.equal(h.plugin.service.s.last?.up, 1);
+  assert.equal(objectWrites(h).length, 1);
+  assert.equal(journalPaths(h).length, 2);
+  h.plugin.onunload();
+});
+
+for (const landed of [true, false])
+  test(
+    "upload lifecycle: a manual lost journal response must be verified before reuse " +
+      landed,
+    async () => {
+      const h = await launch({ data: { "a.md": "staged" } });
+      await attach(h);
+      await rules(h, [
+        ["传输模式", "oneway"],
+        ["自动上传", true],
+      ]);
+      const { api, appState, saved } = h;
+      const send = api.send;
+      api.send = async (req) => {
+        if (
+          new URL(req.url).searchParams.get("method") === "create" &&
+          typeof req.body === "string" &&
+          new URLSearchParams(req.body).get("path").includes("/journal/")
+        ) {
+          if (landed) await send(req);
+          throw Error("missing response");
+        }
+        return send(req);
+      };
+      await h.actions.get("上传至云端")();
+      await h.actions.get("确认本轮新文件")();
+      assert(h.plugin.service.s.pending && !h.actions.has("继续上传"));
+      assert(!h.actions.has("结束上次任务"));
+      const before = api.uploads.length;
+      h.plugin.onunload();
+      api.send = send;
+      const b = await launch({ api, appState, saved, existing: h.v });
+      b.clock.offset += 100001;
+      if (b.plugin.timer !== undefined) await b.fireTimer();
+      b.plugin.center();
+      await b.plugin.active.ready;
+      assert(!b.actions.has("继续上传") && b.actions.has("重新核验"));
+      await b.actions.get("重新核验")();
+      assert.equal(api.uploads.length, before);
+      const c = b.plugin.service;
+      if (landed) {
+        assert.equal(c.s.last?.up, 1);
+        assert(!c.s.upload && !c.s.retryJournal);
+        assert(
+          c.s.ready &&
+            !c.s.review &&
+            !c.s.manualResume &&
+            !c.s.inFlight &&
+            c.s.autoUpload,
+        );
+        assert(!b.actions.has("核对传输范围"));
+        assert.equal(journalPaths(b).length, 2);
+      } else {
+        assert(!c.s.last && c.s.retryJournal && !c.s.ready);
+        assert(!b.actions.has("继续上传"));
+        await b.actions.get("检查未决提交")();
+        assert(b.actions.has("隔离原任务"));
+        assert.equal(api.uploads.length, before);
+      }
+      assert.equal(objectWrites(b).length, 1);
+      b.plugin.onunload();
+    },
+  );
+
+test("upload lifecycle: unstable file retries are bounded and an edit rearms the request", async () => {
+  const h = await oneWayClient();
+  const f = h.v.entries.get("a.md");
+  f.stat.size++;
+  const c = h.plugin.service;
+  for (const seconds of [10, 20, 40, 80, 0]) {
+    await h.fireTimer();
+    assert.equal(c.s.recent.pending, 1);
+    assert(!c.s.last && !c.s.pause && !c.s.recent.removed);
+    if (seconds) {
+      assert(
+        h.plugin.uploadRequest &&
+          h.timers.at(-1) <= 1000 * seconds &&
+          h.timers.at(-1) > 1000 * (seconds - 1),
+      );
+      h.clock.offset += seconds * 1000 + 1;
+    }
+  }
+  assert(!h.plugin.uploadRequest && h.plugin.timer === undefined);
+  assert.match(c.lastIssue, /下次修改/);
+  f.stat.size--;
+  await editNote(h, "a.md", "latest version");
+  h.clock.offset += 60001;
+  await h.fireTimer();
+  assert.equal(c.s.last.up, 1);
+  assert(!h.plugin.uploadRequest && !c.s.recent.pending);
+  h.plugin.onunload();
+});
+
+test("upload lifecycle: a different device wins a path during interruption", async () => {
+  const h = await interruptedUpload(false),
+    peer = await launch({
+      mobile: true,
+      api: h.api,
+      data: { "a.md": "independent version" },
+    });
+  await attach(peer, false);
+  await peer.actions.get("查看同步差异")();
+  await peer.actions.get("确认本轮新文件")();
+  assert.equal(peer.plugin.service.s.last.up, 1);
+  const initial = h.api.uploads.length;
+  h.plugin.center();
+  await h.plugin.active.ready;
+  await h.actions.get("继续上传")();
+  assert.equal(h.api.uploads.length, initial);
+  const c = h.plugin.service;
+  const { plan } = await c.inspect("upload", () => {}, c.check);
+  assert.equal(plan.rows.find((x) => x.path === "a.md")?.kind, "conflict");
+  assert.equal(h.api.uploads.length, initial);
+  assert.equal(journalPaths(h).length, 2);
+  assert.equal(await h.v.read(h.v.entries.get("a.md")), "initial");
+  h.plugin.onunload();
+  peer.plugin.onunload();
+});
+
+test("upload lifecycle: delayed quota reports cannot restore already reserved space", async () => {
+  const h = await oneWayClient(false, {
+    "a.md": "a".repeat(150000),
+    "b.md": "b".repeat(150000),
+  });
+  h.api.quota.total = h.api.quota.used + 200000;
+  h.plugin.timer = undefined;
+  await h.plugin.tick();
+  const c = h.plugin.service;
+  assert.equal(objectWrites(h).length, 1);
+  assert.equal(journalPaths(h).length, 1);
+  assert(c.s.pause.includes("空间") && !c.s.pending && !c.s.last);
+  h.plugin.onunload();
+});
+
+for (const mobile of [false, true])
+  test(
+    "upload lifecycle: input during a warm scan can inspect but never start another write " +
+      mobile,
+    async () => {
+      const data = Object.fromEntries(
+        Array.from({ length: 530 }, (_, i) => ["x" + i + ".md", "seed" + i]),
+      );
+      const h = await oneWayClient(mobile, data);
+      const { plugin: p, dom } = h;
+      const tick = async () => {
+        p.timer = undefined;
+        await p.tick();
+      };
+      await tick();
+      assert.equal(p.service.s.last.up, 530);
+      const phases = new Set();
+      let count = 0;
+      dom.scheduler = {
+        async yield() {
+          await new Promise((resolve) => setImmediate(resolve));
+          if (!p.busy || !p.service.running) return;
+          if (!p.active) {
+            p.center();
+            await p.active.ready;
+          }
+          phases.add(p.service.phase);
+          if (
+            h.toggles.get("自动上传").disabled &&
+            !h.actions.has("上传至云端")
+          )
+            count++;
+        },
+      };
+      await editNote(h, "x1.md", "one change");
+      h.clock.offset += 60001;
+      await tick();
+      assert([...phases].some((k) => k.includes("核对文件 512 / 530")));
+      assert([...phases].some((k) => k.includes("检查云端版本")));
+      assert(count >= 2);
+      assert(!p.service.s.pause && !p.busy);
+      assert.equal(p.service.s.last.up, 1);
+      assert.equal(journalPaths(h).length, 3);
+      p.onunload();
+    },
+  );
+
+test("upload lifecycle: ending an interrupted manual upload needs a successful check and never authorizes additions", async () => {
+  const h = await interruptedUpload(true);
+  const { plugin: p, api } = h,
+    c = p.service;
+  const count = api.uploads.length;
+  p.center();
+  await p.active.ready;
+  assert(h.actions.has("结束上次任务") && h.actions.has("继续上传"));
+  const send = api.send;
+  api.send = async () => {
+    throw Error("offline");
+  };
+  await h.actions.get("结束上次任务")();
+  assert(c.s.manualResume && c.s.inFlight && c.s.pause && c.s.upload);
+  api.send = send;
+  await h.actions.get("结束上次任务")();
+  assert(
+    c.s.ready &&
+      c.s.autoUpload &&
+      c.s.confirmNew &&
+      !c.s.upload &&
+      !c.s.manualResume &&
+      !c.s.pause &&
+      !c.s.inFlight,
+  );
+  assert(!h.actions.has("继续上传"));
+  await h.fireTimer();
+  assert.equal(c.s.recent.pending, 1);
+  assert.equal(api.uploads.length, count);
+  assert.equal(await h.v.read(h.v.entries.get("a.md")), "initial");
+  p.onunload();
+});
+
+for (const mobile of [false, true])
+  test(
+    "upload progress only belongs to the current verification pass " + mobile,
+    async () => {
+      const h = await packedInterruption(mobile);
+      const { api, appState, saved } = h;
+      const b = await launch({ mobile, api, appState, saved, existing: h.v });
+      const p = b.plugin,
+        c = p.service;
+      p.center();
+      await p.active.ready;
+      const initial = p.active.savedProgress;
+      assert(initial && !initial.hidden && !c.activeUpload);
+      assert.equal(c.s.upload.verified, 10);
+      const send = api.send;
+      const samples = [];
+      api.send = async (req) => {
+        samples.push({
+          hidden: initial.hidden,
+          old: !!c.s.upload && !c.activeUpload,
+          bytes: c.activeUpload?.verified,
+          text: p.active.pending?.text,
+        });
+        return send(req);
+      };
+      await b.actions.get("继续上传")();
+      assert(samples.length && samples.every((x) => x.hidden));
+      assert(samples.some((x) => x.old && x.text === "核对上次上传"));
+      assert(
+        samples.filter((x) => x.old).every((x) => !x.text?.includes("已核验")),
+      );
+      assert(
+        samples.some((x) => x.bytes === 10 && x.text?.includes("已核验 10 B")),
+      );
+      assert(!c.activeUpload && !c.s.upload && !p.active.savedProgress);
+      assert.equal(c.s.last.up, 2);
+      assert.equal(objectWrites(b).length, 1);
+      assert.equal(journalPaths(b).length, 2);
+      p.onunload();
+    },
+  );
+
+test("upload lifecycle: verified small-file reuse is visible even on a second interruption", async () => {
+  const h = await packedInterruption(true);
+  const { api, appState, saved } = h;
+  const b = await launch({ mobile: true, api, appState, saved, existing: h.v });
+  const send = api.send;
+  api.send = async (req) => {
+    if (
+      new URL(req.url).searchParams.get("method") === "precreate" &&
+      new URLSearchParams(req.body).get("path").includes("/pages/")
+    )
+      throw Error("no metadata");
+    return send(req);
+  };
+  b.plugin.center();
+  await b.plugin.active.ready;
+  await b.actions.get("继续上传")();
+  const c = b.plugin.service;
+  assert(c.s.pause && c.s.upload && !c.s.last);
+  assert(!c.activeUpload);
+  assert(
+    b.plugin.active.savedProgress && !b.plugin.active.savedProgress.hidden,
+  );
+  assert.equal(c.s.upload.verified, 10);
+  assert.match(b.display.join(" "), /已核验 10 B（含复用）.*尚未提交/);
+  assert.equal(objectWrites(b).length, 1);
+  api.send = send;
+  await b.actions.get("继续上传")();
+  assert.equal(c.s.last.up, 2);
+  assert(!c.s.upload);
+  assert.equal(objectWrites(b).length, 1);
+  b.plugin.onunload();
+});
+
+for (const mobile of [false, true]) {
+  for (const stage of ["objects", "journal"])
+    test(
+      "manual stop: active progress, restart, and exact receipt " +
+        stage +
+        "/" +
+        mobile,
+      async () => {
+        const h = await launch({ mobile, data: { "a.md": "approved" } });
+        await attach(h);
+        await rules(h, [
+          ["传输模式", "oneway"],
+          ["自动上传", true],
+        ]);
+        await h.actions.get("上传至云端")();
+        const { api, appState, saved } = h;
+        const center = h.plugin.active;
+        center.contentEl.scrollTop = 330;
+        const send = api.send;
+        let hit;
+        api.send = async (req) => {
+          const res = await send(req);
+          const u = new URL(req.url);
+          if (
+            !hit &&
+            u.pathname === "/download" &&
+            u.searchParams.get("path")?.includes("/" + stage + "/") &&
+            (stage !== "journal" || journalPaths(h).length === 2)
+          ) {
+            hit = [
+              center.contentEl.scrollTop,
+              center.pending?.parentElement?.parentElement === center.result,
+            ];
+            h.buttons.get("停止并关闭").onclick();
+          }
+          return res;
+        };
+        await h.actions.get("确认本轮新文件")();
+        const c = h.plugin.service,
+          s = c.s;
+        assert.deepEqual(hit, [0, true]);
+        assert(!h.plugin.active);
+        assert(!s.last && !s.recent.failed && s.autoUpload);
+        assert.equal(s.manualResume, "upload");
+        assert.equal(s.inFlight, "manual");
+        assert(!c.lastIssue);
+        const unknown = stage === "journal";
+        assert.equal(!!s.pending, unknown);
+        assert.equal(!!s.pause, unknown);
+        const state = unknown ? "异常暂停" : "待处理";
+        assert.equal(c.display(), state);
+        const writes = api.uploads.length;
+        h.plugin.onunload();
+        api.send = send;
+        const b = await launch({ mobile, existing: h.v, appState, saved, api });
+        b.clock.offset += 180000;
+        if (b.plugin.timer !== undefined) await b.fireTimer();
+        assert.equal(api.uploads.length, writes);
+        assert.equal(b.plugin.service.display(), state);
+        b.plugin.center();
+        await b.plugin.active.ready;
+        assert.equal(b.actions.has("继续上传"), !unknown);
+        assert.equal(b.actions.has("重新核验"), unknown);
+        await b.actions.get(unknown ? "重新核验" : "继续上传")();
+        const next = b.plugin.service.s;
+        assert(
+          !next.pause && !next.manualResume && !next.pending && !next.inFlight,
+        );
+        assert.equal(next.last?.up, 1);
+        assert.equal(objectWrites(b).length, 1);
+        assert.equal(journalPaths(b).length, 2);
+        if (unknown) assert.equal(api.uploads.length, writes);
+        b.plugin.onunload();
+      },
+    );
+}
+
+for (const mobile of [false, true]) {
+  for (const fault of ["none", "missing", "short", "checkpoint"]) {
+    test(
+      "incremental safety: protect the actual predecessor, not unrelated staging: " +
+        fault +
+        "/" +
+        mobile,
+      async () => {
+        const h = await oneWayClient(mobile);
+        await h.fireTimer();
+        const c = h.plugin.service,
+          { api } = h;
+        assert.equal(journalPaths(h).length, 2);
+        const original = objectWrites(h)[0];
+        const affected = original.slice(0, original.lastIndexOf("/"));
+        const unrelated = seedOtherWrites(h, 257);
+        const hash = c.ledger.base.get("a.md").hash;
+        const keysBefore = api.uploads.length;
+        const previous = c.s.last;
+        if (fault === "missing") api.nodes.delete(original);
+        if (fault === "short") {
+          const obj = api.nodes.get(original);
+          obj.size = 1;
+          obj.data = obj.data.slice(0, 1);
+        }
+        if (fault === "checkpoint") c.ledger.checkpoints.add("9".repeat(64));
+        const count = api.calls.length;
+        await editNote(h, "a.md", "new content");
+        h.clock.offset += 60001;
+        await h.fireTimer();
+        const listed = api.calls
+          .slice(count)
+          .map((r) => new URL(r.url).searchParams.get("dir"))
+          .filter(Boolean);
+        assert(listed.includes(affected));
+        const dirs = new Set(listed.filter((d) => d.includes("/objects/")));
+        for (const d of dirs)
+          assert(
+            d === affected ||
+              objectWrites(h).some((p) => p.startsWith(d + "/")),
+          );
+        assert(unrelated.every((key) => api.nodes.has(key)));
+        assert(
+          !api.calls
+            .slice(count)
+            .some((r) => new URL(r.url).searchParams.get("path") === original),
+        );
+        if (fault === "none") {
+          assert(!c.s.pause && !c.s.pending && !c.s.inFlight);
+          assert.equal(journalPaths(h).length, 3);
+          assert.equal(c.s.last.up, 1);
+          assert.notEqual(c.ledger.base.get("a.md").hash, hash);
+          h.plugin.center();
+          await h.plugin.active.ready;
+          await h.actions.get("历史与恢复")();
+          const from = api.calls.length;
+          await h.actions.get("检查空间")();
+          const audit = api.calls
+            .slice(from)
+            .map((r) => new URL(r.url).searchParams.get("dir"));
+          assert(
+            unrelated.every((k) =>
+              audit.includes(k.slice(0, k.lastIndexOf("/"))),
+            ),
+          );
+        } else {
+          assert.match(c.s.pause, /原版本不完整|缺少已确认恢复点/);
+          assert.equal(api.uploads.length, keysBefore);
+          assert.equal(journalPaths(h).length, 2);
+          assert.equal(c.s.recent.failed, 1);
+          assert.equal(c.s.last, previous);
+          assert.equal(c.ledger.base.get("a.md").hash, hash);
+        }
+        h.plugin.onunload();
+      },
+    );
+  }
+}

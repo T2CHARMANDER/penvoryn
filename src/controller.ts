@@ -72,7 +72,8 @@ import {
   uploadEvent,
   cloudOnly,
 } from "./transfer";
-import { point, space, reclaim } from "./points";
+import { approval, finishUpload, resumable, UploadSession } from "./upload";
+import { point, reclaim } from "./points";
 import { policy, cleanup } from "./history";
 import { networkSession, networkScope, NetworkPause } from "./mobile-network";
 import { pinConfig } from "./obsidian/vault-preview";
@@ -163,7 +164,13 @@ async function flush(app: App, guard: () => void) {
     }
   }
 }
-export type Outcome = { stats: Stats; point?: string; info?: string };
+export type Outcome = {
+  stats: Stats;
+  notesOnly: boolean;
+  point?: string;
+  info?: string;
+  unstable?: number;
+};
 export type Display =
   | "未连接"
   | "正在检查"
@@ -194,6 +201,11 @@ export class Controller {
   loadingError = "";
   badLedger = false;
   status: Display = "就绪";
+  phase = "";
+  private session?: UploadSession;
+  get activeUpload() {
+    return this.session?.progress;
+  }
   lastIssue = "";
   retryAt = 0;
   private retry = 0;
@@ -223,6 +235,7 @@ export class Controller {
       }
       this.pinned();
       this.settings.normalize();
+      if (s?.upload) this.hints("restore", s);
       this.retryAt = s?.retryAt ?? 0;
       this.loaded = true;
     } catch (e) {
@@ -237,10 +250,11 @@ export class Controller {
   }
   display(): Display {
     const s = this.s;
-    if (this.loadingError || s?.pause) return "异常暂停";
+    if (this.loadingError) return "异常暂停";
     if (!s) return "未连接";
     if (!this.loaded) return "正在检查";
     if (this.running) return this.status;
+    if (s.pause) return "异常暂停";
     if (
       s.old ||
       s.review ||
@@ -333,8 +347,25 @@ export class Controller {
   }
   async save(s?: LocalState) {
     await this.prepareUpgrade();
+    const old = this.s;
     this.settings.save(s);
+    if (old?.upload && s?.generation !== old.generation)
+      this.hints("forget", old);
     this.refresh();
+  }
+  private hints(action: "restore" | "checkpoint" | "forget", s: LocalState) {
+    this.check();
+    try {
+      this.drafts[action](this.app, s);
+    } catch {
+      // An optional acceleration record must not block a receipt or recovery.
+      if (action === "restore") this.drafts.clear();
+    }
+  }
+  private completed(s: LocalState) {
+    const hints = s.upload;
+    finishUpload(s);
+    if (hints) this.hints("forget", s);
   }
   async switchTo(s?: LocalState) {
     const old = this.s;
@@ -484,22 +515,44 @@ export class Controller {
       this.check,
     );
   }
-  async inspect(
-    task: Task,
+  private async prepareTransfer(
+    s: LocalState,
     report: Report,
     guard: () => void,
-    automatic = false,
+    preview?: Plan,
   ) {
-    const s = this.state();
     this.check();
     report("保存正在编辑的笔记");
     await flush(this.app, guard);
+    guard();
+    this.check();
+    ensure(this.s === s);
+    if (navigator.onLine === false)
+      throw new NetworkPause("设备离线，请联网后再试。");
     const network = networkSession(s.network);
+    if (preview && preview.notesOnly !== network.notesOnly)
+      throw new NetworkPause("网络已变化，请重新查看同步差异。");
+    return network;
+  }
+  async inspect(task: Task, report: Report, guard: () => void) {
+    const s = this.state();
+    const network = await this.prepareTransfer(s, report, guard);
+    return this.readPlan(s, task, report, guard, network, false);
+  }
+  private async readPlan(
+    s: LocalState,
+    task: Task,
+    report: Report,
+    guard: () => void,
+    network: ReturnType<typeof networkSession>,
+    automatic: boolean,
+  ) {
     const valid = () => {
       guard();
       this.check();
       network.check();
     };
+    valid();
     const d = await this.drive(valid),
       store = d.store(s.id);
     report("检查云端版本");
@@ -677,9 +730,23 @@ export class Controller {
     this.ledger.kept = kept;
     await this.persist(s);
   }
-  async approve(plan: Plan, store: Store) {
-    const s = this.state();
-    ensure(s === plan.state && !s.pause && !s.pending && !s.inFlight);
+  async approve(plan: Plan, store: Store, enableUpload = false) {
+    const current = this.state();
+    ensure(
+      current === plan.state &&
+        !current.pause &&
+        !current.pending &&
+        !current.inFlight &&
+        current.generation === plan.generation,
+    );
+    if (enableUpload)
+      ensure(
+        current.mode === "oneway" &&
+          !current.ready &&
+          !current.retryJournal &&
+          !current.manualResume,
+      );
+    const s = enableUpload ? { ...current, autoUpload: true } : current;
     if (s.returning) {
       await flush(this.app, this.check);
       const freshPlan = await scan(
@@ -748,6 +815,7 @@ export class Controller {
         !this.running,
     );
     s.manualResume = undefined;
+    this.completed(s);
     this.settings.save(s);
     this.refresh();
   }
@@ -786,6 +854,7 @@ export class Controller {
         this.ledger = ledger;
         s.ready = false;
         s.review = "已隔离未决路径，请检查最新差异";
+        this.completed(s);
         s.manualResume = undefined;
         s.retryJournal = undefined;
         s.retryOrigin = undefined;
@@ -830,6 +899,16 @@ export class Controller {
   }
   private async verifyOutstanding(guard: () => void, automatic: boolean) {
     const s = this.state();
+    let reviewedUpload =
+      resumable(s) ||
+      (s.mode === "oneway" &&
+        s.ready &&
+        !s.review &&
+        !s.returning &&
+        !s.pending &&
+        !s.retryJournal &&
+        !s.manualResume &&
+        s.upload?.origin === "automatic");
     if (automatic)
       ensure(
         !s.pause &&
@@ -870,9 +949,35 @@ export class Controller {
               });
           }
           if (task) {
-            s.attempt = undefined;
+            // Rechecking by hand does not change who owned the upload.
+            // Keep an existing approval only for this complete, current
+            // receipt. A later edit still needs its own fresh plan.
             if (
-              automatic &&
+              !automatic &&
+              task === "upload" &&
+              (origin === "manual"
+                ? s.manualResume === task
+                : s.inFlight === origin && s.autoUpload && !s.manualResume) &&
+              s.mode === "oneway" &&
+              s.ready &&
+              !s.review &&
+              !s.returning &&
+              !s.old &&
+              !s.retryJournal &&
+              s.upload?.origin === origin &&
+              s.upload.items === stats.up &&
+              stats.up &&
+              !stats.pending &&
+              !stats.removed &&
+              receipt &&
+              hashText(receipt) === id
+            ) {
+              reviewedUpload = true;
+              s.manualResume = undefined;
+            }
+            this.completed(s);
+            if (
+              (automatic || (reviewedUpload && origin === "automatic")) &&
               task === "upload" &&
               s.verifyFull &&
               stats.up &&
@@ -910,7 +1015,7 @@ export class Controller {
     s.pending = undefined;
     s.inFlight = undefined;
     s.pause = "";
-    if (!automatic) {
+    if (!automatic && !reviewedUpload) {
       s.ready = false;
       s.review = "已核对上次状态，请检查最新差异";
     }
@@ -923,7 +1028,7 @@ export class Controller {
   async run(
     task: Task,
     origin: Origin,
-    report: Report,
+    notify: Report,
     guard: () => void,
     preview?: Plan,
     acceptNew = false,
@@ -950,16 +1055,27 @@ export class Controller {
     ensure(task === "sync" || auto || preview, "单向传输需要先预览。");
     this.running = true;
     this.status = "正在检查";
+    this.phase = "";
+    const report: Report = (message) => {
+      if (message !== this.phase) {
+        this.phase = message;
+        this.refresh();
+      }
+      notify(message);
+    };
     this.refresh();
     const previousManual = s.manualResume;
+    let stage: "exclusive" | "local" | "remote" = "exclusive";
+    const claimManual = () => {
+      if (auto || s.manualResume) return;
+      s.manualResume = task;
+      s.pointCommit = undefined;
+      this.settings.save(s);
+    };
     let result: Stats | undefined;
     try {
       await checkExclusive(this.app.vault);
-      if (!auto && !s.manualResume) {
-        s.manualResume = task;
-        s.pointCommit = undefined;
-        this.settings.save(s);
-      }
+      stage = "local";
       const check = () => {
         this.check();
         guard();
@@ -967,10 +1083,19 @@ export class Controller {
           throw new NetworkPause("应用不在前台。");
       };
       check();
-      const { store, plan, deletes, valid } = await this.inspect(
+      const network = await this.prepareTransfer(s, report, check, preview);
+      check();
+      network.check();
+      // Ownership begins after local preflight but before the first remote
+      // request. A blocked retry must not disturb the original receipt.
+      stage = "remote";
+      claimManual();
+      const { store, plan, deletes, valid } = await this.readPlan(
+        s,
         task,
         report,
         check,
+        network,
         auto,
       );
       ensure(
@@ -1036,6 +1161,13 @@ export class Controller {
         )
           s.pointCommit = pointCommit(s, receipt.id);
         try {
+          // Persist the verified result in the same settings revision as
+          // removal of the receipt. A restart after this point must not
+          // show staged bytes as uncommitted or forget the transfer.
+          if (receipt?.kind === "journal" && task === "upload" && result) {
+            mark(s, { ...result, at: Date.now(), task, origin });
+            this.completed(s);
+          }
           s.pending = undefined;
           await this.persist(s);
         } catch (e) {
@@ -1066,36 +1198,8 @@ export class Controller {
             [...choices.values()].some((c) => c.decision !== "remote")) ||
           acceptNew;
         if (writes) {
-          const attempt = hashText(
-            JSON.stringify([plan.signature, acceptNew, [...(choices ?? [])]]),
-          );
-          const resume = s.attempt === attempt;
-          const now = Date.now();
-          if (
-            !resume &&
-            (s.maintenance ||
-              s.attempt ||
-              !s.inspectedAt ||
-              now < s.inspectedAt ||
-              now - s.inspectedAt > 86400000 ||
-              plan.index.ids.size % 32 === 0)
-          ) {
-            report("检查云端存储空间");
-            const usage = await space(
-              store,
-              plan.index,
-              policy(this.app),
-              this.ledger,
-            );
-            valid();
-            s.maintenance = usage.blocked;
-            s.inspectedAt = now;
-            this.settings.save(s);
-            ensure(
-              !usage.blocked,
-              "未确认对象超过维护保护线，暂停新增。请先检查存储空间。",
-            );
-          }
+          const attempt = approval(plan, acceptNew, choices);
+          if (s.attempt !== attempt) finishUpload(s);
           s.attempt = attempt;
         }
         s.inFlight = origin;
@@ -1111,6 +1215,16 @@ export class Controller {
             ? "正在上传"
             : "正在下载";
       this.refresh();
+      if (task === "upload")
+        this.session = new UploadSession(s, origin, (checkpoint) => {
+          valid();
+          if (checkpoint) {
+            this.settings.save(s);
+            this.hints("checkpoint", s);
+          }
+          this.refresh();
+          notify(this.phase);
+        });
       const action = {
         report,
         origin,
@@ -1119,6 +1233,7 @@ export class Controller {
         cache: this.cache,
         retry: () => s.retryJournal,
         drafts: this.drafts,
+        session: this.session,
         receipt: receiptRows,
         progress: (value: Stats) => {
           result = value;
@@ -1131,7 +1246,8 @@ export class Controller {
       };
       const out = await execute(plan, store, this.ledger, action);
       result = out.stats;
-      if (out.index !== plan.index) s.attempt = undefined;
+      if (out.index !== plan.index || (task === "upload" && !s.retryJournal))
+        this.completed(s);
       if (out.settled.size && deletes.size) {
         const current = intents(this.app, s);
         for (const path of out.settled)
@@ -1157,7 +1273,14 @@ export class Controller {
       }
       s.name = out.index.name;
       s.witness = out.index.tips;
-      const outcome: Outcome = { stats: result };
+      const outcome: Outcome = {
+        stats: result,
+        notesOnly: plan.notesOnly,
+        unstable: out.unstable,
+      };
+      if (out.unstable)
+        outcome.info =
+          out.unstable + " 项文件仍在写入或长度不符，已保留原版本。";
       await this.preview.refresh(this.app, s, plan.rows, this.ledger);
       const daily =
         task === "sync" &&
@@ -1178,7 +1301,6 @@ export class Controller {
         (uploadPoint || daily) &&
         !choices?.size &&
         !s.retryJournal &&
-        !s.maintenance &&
         s.verifyFull &&
         !result.pending &&
         !result.deferred &&
@@ -1269,18 +1391,24 @@ export class Controller {
       this.retryAt = 0;
       return outcome;
     } catch (e) {
+      if (stage === "local" && e instanceof NetworkPause) throw e;
       this.dirty = true;
-      this.lastIssue = reason(e);
+      // A deliberate stop is not a transport failure. Do not release the
+      // manual owner or clear the in-flight barrier: a restart must still
+      // verify the batch, especially when the commit may already exist.
+      const stopped = !auto && e instanceof UserStop;
+      this.lastIssue = stopped ? "" : reason(e);
       try {
         this.check();
+        // Failed saves and explicit stops still need the manual barrier.
+        if (stage === "local") claimManual();
         if (e instanceof SlotLost) s.pending = undefined;
         if (transient(e) && auto) {
           if (!s.pending) s.inFlight = undefined;
           this.retry = waitTime(e, this.retry);
           this.retryAt = s.retryAt = Date.now() + this.retry;
-        } else if (s.pending || s.inFlight || auto) {
-          s.pause = s.pending ? "上次提交结果待核验。" : this.lastIssue;
-        }
+        } else if (s.pending) s.pause = "上次提交结果待核验。";
+        else if (!stopped && (s.inFlight || auto)) s.pause = this.lastIssue;
         const stats = result ?? emptyStats();
         // A superseded plan needs revalidation, not a failed-file count.
         const recheck = auto && !s.pending && changedPlan(e);
@@ -1293,13 +1421,16 @@ export class Controller {
           ...(recheck && { recheck }),
         });
         this.settings.save(s);
+        if (s.upload) this.hints("checkpoint", s);
       } catch {
         this.loadingError = "上次任务记录未保存，请重新打开插件核验。";
       }
       throw e;
     } finally {
       this.writing = undefined;
+      this.session = undefined;
       this.running = false;
+      this.phase = "";
       this.refresh();
     }
   }

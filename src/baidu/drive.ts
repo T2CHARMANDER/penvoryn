@@ -16,8 +16,24 @@ import {
   isRecord,
   isList,
 } from "../core";
-import { ApiError, Http, ReadFailure, trusted, validateRoot } from "./auth";
+import {
+  ApiError,
+  Http,
+  ReadFailure,
+  ReadResponseError,
+  UnavailableLink,
+  trusted,
+  validateRoot,
+} from "./auth";
 import { isSyncPath } from "../obsidian/vault-preview";
+function checkLength(data: ArrayBuffer | undefined, expected: number) {
+  const size = data?.byteLength ?? 0;
+  if (size < expected)
+    throw new ReadResponseError(
+      "网盘读取不完整，收到 " + size + " / " + expected + " 字节。",
+    );
+  ensure(data && size === expected, "网盘返回的正文长度异常。");
+}
 type Entry =
   | { path: string; isdir: 1 }
   | {
@@ -80,6 +96,15 @@ type Params = Record<string, string>;
 const base = "https://pan.baidu.com/rest/2.0/xpan/";
 const knownReceipts = new Map<string, string[]>();
 const aliasFile = "display-name.json";
+export function vaultNumber(id: string, allIds: string[]) {
+  let n = 8;
+  while (
+    n < id.length &&
+    allIds.some((other) => other !== id && other.slice(0, n) === id.slice(0, n))
+  )
+    n += 4;
+  return id.slice(0, n);
+}
 export function vaultOptions(
   items: { id: string; name: string }[],
   allIds = items.map((i) => i.id),
@@ -89,15 +114,7 @@ export function vaultOptions(
   return items.map(({ id, name }, i) => {
     const same = items.filter((_, j) => names[i] === names[j] && i !== j);
     if (!same.length && items.length === allIds.length) return [id, name];
-    let n = 8;
-    while (
-      n < id.length &&
-      allIds.some(
-        (other) => other !== id && other.slice(0, n) === id.slice(0, n),
-      )
-    )
-      n += 4;
-    return [id, id.slice(0, n) + " · " + name];
+    return [id, vaultNumber(id, allIds) + " · " + name];
   });
 }
 function info(file: Entry | undefined, path: string) {
@@ -237,14 +254,37 @@ export class Drive {
     return this.view(path);
   }
   private async download(item: Entry, path: string, range?: ByteRange) {
+    // Refresh the temporary link once, never its upload. Each read must
+    // independently match the listing identity and exact byte boundaries.
+    try {
+      return await this.readLink(item, path, range);
+    } catch (error) {
+      if (!(
+        error instanceof ReadResponseError || error instanceof UnavailableLink
+      ))
+        throw error;
+      this.http.guard();
+      return this.readLink(item, path, range);
+    }
+  }
+  private async readLink(item: Entry, path: string, range?: ByteRange) {
     const id = info(item, path);
     const r = await this.api("filemetas", {
       dlink: "1",
       fsids: JSON.stringify([id]),
     });
-    ensure(isList(r.list) && r.list.length === 1);
-    const meta = r.list[0];
-    ensure(isRecord(meta));
+    // A successful single-ID lookup can temporarily return no row. Share
+    // download's one read refresh; never retry the write or guess an ID.
+    if (r.errno === 0 && isList(r.list) && r.list.length === 0)
+      throw new UnavailableLink("网盘暂未返回文件信息，请稍后重新核验。");
+    const meta = isList(r.list) && r.list.length === 1 ? r.list[0] : undefined;
+    ensure(
+      isRecord(meta) &&
+        meta.error == null &&
+        (meta.errno === undefined || meta.errno === 0) &&
+        (meta.error_code === undefined || meta.error_code === 0),
+      "网盘返回的文件信息异常，已停止核验。",
+    );
     ensure(
       item.isdir === 0 &&
         info(entry(meta), path) === id &&
@@ -272,17 +312,18 @@ export class Drive {
       )?.[1];
       ensure(
         response.status === 206 &&
-          returned === "bytes " + start + "-" + end + "/" + item.size &&
-          response.arrayBuffer?.byteLength === length,
+          returned === "bytes " + start + "-" + end + "/" + item.size,
         "网盘未按指定范围返回正文，本次读取已停止。",
       );
+      checkLength(response.arrayBuffer, length);
       return response.arrayBuffer;
     }
     const res = await this.http.download(url);
     ensure(
-      res.status === 200 && res.arrayBuffer?.byteLength === item.size,
-      "下载不完整。请检查网络后重试。",
+      res.status === 200,
+      "网盘读取被拒绝或响应异常，状态码 " + res.status + "。",
     );
+    checkLength(res.arrayBuffer, item.size);
     return res.arrayBuffer;
   }
   private async upload(path: string, bytes: ArrayBuffer) {
@@ -462,6 +503,22 @@ export class Drive {
     ensure(validId(id));
     const base = this.unified + "/" + id;
     const dirs = new Map<string, Map<string, Entry>>();
+    // A store lives for one operation. Charge only new immutable addresses,
+    // including index pages and receipts, never an existing verified object.
+    let balance: number | undefined,
+      charged = 0;
+    const reserve = async (size: number, preview = false) => {
+      if (balance === undefined || charged >= 64 * 1024 ** 2) {
+        // A lagging server quota must not restore bytes reserved earlier
+        // in this operation. A new operation gets a fresh snapshot.
+        balance = Math.min(balance ?? Infinity, await this.available());
+        charged = 0;
+      }
+      ensure(balance >= size, "云端可用空间不足，未写入新数据。");
+      if (preview) return;
+      balance -= size;
+      charged += size;
+    };
     const created = new Set<string>();
     const scan = async (dir: string, pass?: 0 | 1) => {
       const list =
@@ -525,6 +582,18 @@ export class Drive {
       id,
       available: () => this.available(),
       get: find,
+      preflight: async (kind, key, size, parent) => {
+        const { dir, name } = address(kind, key);
+        if (dirs.get(dir)?.has(name)) return; // putChecked will still verify.
+        const full = parent ? size * 2 + 128 : size;
+        // On a tight quota the earlier attempt may already own the slot.
+        // Do not insist on room for a second copy of the same receipt.
+        if (parent && (balance === undefined || balance < full)) {
+          const existing = await scan(sequence, 0);
+          if (existing.has(parent + ".json")) return reserve(size, true);
+        }
+        await reserve(full, true);
+      },
       fence: {
         created: (key) => created.has(key),
         clock: () => this.http.listedAt,
@@ -538,6 +607,9 @@ export class Drive {
           const dir = base + "/sequence",
             name = parent + ".json",
             path = dir + "/" + name;
+          const current = dirs.get(dir);
+          if (current?.has(name)) return readDecision(current, parent);
+          await reserve(128 + proposal.byteLength);
           const claim = new Uint8Array(128 + proposal.byteLength);
           claim.set(utf8(parent + (await digest(proposal))));
           claim.set(new Uint8Array(proposal), 128);
@@ -656,7 +728,8 @@ export class Drive {
           ":",
         );
       },
-      list: async (kind) => {
+      list: async (kind, objects) => {
+        ensure(!objects || kind === "objects");
         const parent = address(kind, "0".repeat(64)).parent;
         const result = new Map<string, number>();
         const contents = async (dir: string) => {
@@ -668,20 +741,32 @@ export class Drive {
               "远程清单包含重复或无法识别的数据。",
             );
             info(item, path);
-            result.set(key, item.size);
+            if (!objects || objects.has(key)) result.set(key, item.size);
           }
         };
         if (kind === "objects") {
-          const shards = [...(await scan(parent))];
-          for (const [shard, x] of shards)
-            ensure(x.isdir === 1 && /^[a-f0-9]{2}$/.test(shard));
+          // A transfer knows which existing blocks it might supersede.
+          // Inventory/collection must still enumerate the entire namespace.
+          const shards = new Set<string>();
+          if (objects) {
+            for (const id of objects) {
+              ensure(isHash(id));
+              shards.add(id.slice(0, 2));
+            }
+          } else {
+            for (const [shard, x] of await scan(parent)) {
+              ensure(x.isdir === 1 && /^[a-f0-9]{2}$/.test(shard));
+              shards.add(shard);
+            }
+          }
+          const names = [...shards];
           // Leave a slot for one unresolved read. Never dispatch more work
           // after an error or allow an old listing to spill into the next run.
-          for (let i = 0; i < shards.length; i += 2) {
+          for (let i = 0; i < names.length; i += 2) {
             const pair = await Promise.allSettled(
-              shards
+              names
                 .slice(i, i + 2)
-                .map(([shard]) => contents(parent + "/" + shard)),
+                .map((shard) => contents(parent + "/" + shard)),
             );
             for (const reply of pair)
               if (reply.status === "rejected") throw reply.reason;
@@ -705,6 +790,7 @@ export class Drive {
         dirs.set(dir, items);
         let fresh: unknown;
         if (!items.has(name)) {
+          await reserve(data.byteLength);
           try {
             fresh = await this.upload(path, data);
           } catch (e) {

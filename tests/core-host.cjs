@@ -77,6 +77,8 @@ exports.memory = (id = globalThis.crypto.randomUUID(), MissingObject) => {
         require("node:assert/strict").deepEqual(data[k].get(id), b);
         return;
       }
+      // Capacity is enforced by the immutable store, only on a real insert.
+      if ((await store.available()) < b.byteLength) throw Error("no capacity");
       data[k].set(id, b.slice(0));
     },
     async available() {

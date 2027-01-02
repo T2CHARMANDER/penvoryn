@@ -48,6 +48,16 @@ export type Rules = {
   network: NetworkMode;
   verifyFull: boolean;
 };
+// Small bounded progress record. Neither statistics nor an address hint
+// authorizes a write or constitutes a published remote version.
+export type UploadWork = {
+  v: 1;
+  origin: Origin;
+  items: number;
+  blocks: number;
+  verified: number;
+  checking: number;
+};
 export type LocalState = Rules & {
   v: 3;
   device: string;
@@ -59,13 +69,12 @@ export type LocalState = Rules & {
   checked: number;
   retryJournal?: string;
   retryOrigin?: Origin;
-  inspectedAt?: number;
   attempt?: string;
+  upload?: UploadWork;
   nextFull?: number;
   lastPoint?: number;
   // Scope + submitted journal id, never a time or a replayable file operation.
   pointCommit?: string;
-  maintenance?: boolean;
   scanLegacyAt?: number;
   witness?: string[];
   replacedLedger?: string;
@@ -189,12 +198,19 @@ export function checked(s: unknown): asserts s is LocalState {
       (s.retryOrigin === undefined ||
         s.retryOrigin === "manual" ||
         s.retryOrigin === "automatic") &&
-      (s.inspectedAt === undefined || uint(s.inspectedAt)) &&
       (s.attempt === undefined || isHash(s.attempt)) &&
+      (s.upload === undefined ||
+        (isRecord(s.upload) &&
+          s.upload.v === 1 &&
+          isHash(s.attempt) &&
+          (s.upload.origin === "manual" || s.upload.origin === "automatic") &&
+          uint(s.upload.items) &&
+          uint(s.upload.blocks) &&
+          uint(s.upload.verified) &&
+          uint(s.upload.checking))) &&
       (s.nextFull === undefined || uint(s.nextFull)) &&
       (s.lastPoint === undefined || uint(s.lastPoint)) &&
       (s.pointCommit === undefined || isHash(s.pointCommit)) &&
-      (s.maintenance === undefined || typeof s.maintenance === "boolean") &&
       (s.witness === undefined ||
         (Array.isArray(s.witness) && s.witness.every(isHash))) &&
       (s.replacedLedger === undefined || isHash(s.replacedLedger)) &&
@@ -305,7 +321,7 @@ export function decode(raw: unknown): LocalState | undefined {
 function binding(raw: unknown): LocalState {
   checked(raw);
   const clean = { ...raw };
-  for (const key of ["minutes", "hour", "due"])
+  for (const key of ["minutes", "hour", "due", "maintenance", "inspectedAt"])
     Reflect.deleteProperty(clean, key);
   return clean;
 }
@@ -387,6 +403,8 @@ export class Settings {
       ready: false,
       returning: true,
       pointCommit: undefined,
+      attempt: undefined,
+      upload: undefined,
       generation: uuid(),
       review: "重新连接：核对差异，不沿用旧删除与批准",
     };
@@ -433,7 +451,7 @@ export class Settings {
     this.expected = raw;
   }
 }
-export function change(s: LocalState, rules: Rules) {
+export function change(s: LocalState, rules: Rules, explicitNew = false) {
   ensure(
     s.mode === rules.mode || (!s.pause && !s.manualResume),
     "请先处理上次任务，再切换传输模式。",
@@ -460,6 +478,17 @@ export function change(s: LocalState, rules: Rules) {
   ] as const)
     Object.assign(next, { [key]: rules[key] });
   if (samePaths) next.exclude = s.exclude;
+  const wider =
+    !previous.coveredBy(proposed) || (next.sendFiles && !s.sendFiles);
+  if (
+    !explicitNew &&
+    (wider ||
+      (s.mode !== "oneway" &&
+        (!samePaths ||
+          next.sendFiles !== s.sendFiles ||
+          next.network !== s.network)))
+  )
+    next.confirmNew = true;
   checked(next);
   const sameScope =
     next.mode === s.mode &&
@@ -475,19 +504,25 @@ export function change(s: LocalState, rules: Rules) {
     next.autoUpload === s.autoUpload
   )
     return s;
-  // Disabling automation cannot expand an approved scope.
-  // Enabling automation still requires its first review.
+  // Switching automation on or off does not change the approved scope.
+  // A one-way rule save is explicit; it cannot propagate a deletion.
   if (
-    sameScope &&
     s.ready &&
     !s.review &&
     !s.returning &&
     !s.pause &&
     !s.manualResume &&
-    (automated(s) || !automated(next))
+    (sameScope || (s.mode === "oneway" && next.mode === "oneway"))
   ) {
+    if (!sameScope) {
+      next.generation = uuid();
+      next.attempt = undefined;
+      next.upload = undefined;
+    }
     return next;
   }
+  next.attempt = undefined;
+  next.upload = undefined;
   next.generation = uuid();
   next.ready = false;
   next.review = "请核对本机范围及尚未处理的差异";

@@ -210,7 +210,7 @@ test("retired metadata guard stops only additional manifests, including manual o
     return entries;
   };
   const x = await api.space(h.store, await h.open(), api.defaults);
-  assert(x.pointBlocked && !x.blocked);
+  assert(x.pointBlocked && !Object.hasOwn(x, "blocked"));
   assert.equal(await h.point(start + 11 * day), undefined);
   await h.edit("a.md", "different");
   await h.run();
@@ -652,6 +652,37 @@ test("a protected missing original is not a normal retirement", async () => {
     assert.equal(y.ledger.base.get(path).hash, api.hashText("latest"));
   }
 });
+
+for (const mode of ["oneway", "sync"])
+  test(
+    "incremental safety: truncated packed predecessor never advances " + mode,
+    async () => {
+      const h = await make(
+        { "a.md": "before", "b.md": "middle", "c.md": "after" },
+        mode,
+      );
+      await h.run();
+      const idx = await h.open();
+      const [id, offset, length] = idx.heads.get("b.md")[0].content.parts[0];
+      assert(offset > 0);
+      const old = h.store.data.objects.get(id);
+      h.store.data.objects.set(id, old.slice(0, offset + length - 1));
+      await h.edit("b.md", "edited");
+      h.store.calls.length = 0;
+      await assert.rejects(h.run(), /原版本不完整/);
+      assert(!h.store.calls.some(([op]) => op === "put"));
+      assert.equal(h.get("b.md"), "edited");
+      assert.equal(
+        h.ledger.base.get("b.md").version,
+        idx.heads.get("b.md")[0].version,
+      );
+      h.store.data.objects.set(id, old);
+      const writes = await h.run();
+      assert.equal(writes.stats.up, 1);
+      assert.equal(writes.stats.removed, 0);
+      assert.equal(writes.stats.pending, 0);
+    },
+  );
 
 test("whole chunks and a short tail: expired addresses are never reissued, even if present", async () => {
   const original = "X".repeat(api.MAX) + "Y".repeat(api.MAX) + "end";

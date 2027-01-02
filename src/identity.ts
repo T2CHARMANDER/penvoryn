@@ -7,7 +7,10 @@ export const brand = "Penvoryn";
 export const instanceKey = "baidu-vault-sync-instance-v1";
 
 // Only inspect the vault's enabled IDs, never the other plugin's settings.
-export async function checkExclusive(vault: Vault) {
+export async function checkExclusive(
+  vault: Vault,
+  phase: "restore" | "action" = "action",
+) {
   let ids: unknown;
   try {
     ids = JSON.parse(
@@ -31,5 +34,11 @@ export async function checkExclusive(vault: Vault) {
     !ids.includes("baidu-vault-sync"),
     brand +
       " 已暂停。请先在第三方插件中关闭 Baidu Vault Sync，再重新打开本插件。",
+  );
+  // During re-enable the persisted list can still describe the previous
+  // state. Only restoring a local binding can use that list, never an action.
+  ensure(
+    phase === "restore" || ids.includes("penvoryn"),
+    "启用列表中未找到 " + brand + "，请核对后重新打开控制中心。",
   );
 }

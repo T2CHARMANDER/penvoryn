@@ -62,3 +62,17 @@ export function json(data: ArrayBuffer): unknown {
   }
 }
 export type Report = (status: string) => void;
+
+// Resolved promises alone do not let the WebView paint or dispatch input.
+// This is a continuation of the current batch, not an automation timer.
+function canYield(value: unknown): value is { yield(): Promise<void> } {
+  return isRecord(value) && typeof value.yield === "function";
+}
+export async function yieldToHost() {
+  if (typeof window === "undefined") return;
+  if ("scheduler" in window && canYield(window.scheduler)) {
+    await window.scheduler.yield();
+  } else {
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 1));
+  }
+}

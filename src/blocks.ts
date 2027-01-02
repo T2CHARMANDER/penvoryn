@@ -1,4 +1,5 @@
 import { sha256 } from "@noble/hashes/sha2.js";
+import { hashText, isHash, uint, type LocalState, type Storage } from "./state";
 import { checkSources, due, type replacementGuard } from "./catalog";
 import {
   ensure,
@@ -7,6 +8,7 @@ import {
   MAX,
   utf8,
   TransmissionFailure,
+  isList,
   type Report,
 } from "./core";
 import {
@@ -180,11 +182,93 @@ const key = (path: string, hash: string) =>
 
 // Only positions and expected lengths, no plaintext, filenames or queue.
 // Never serialize a hint into a receipt or use it as proof of a transfer.
-type Draft = { content: Content; uncertainSize?: number };
+type Draft = {
+  content: Content;
+  uncertainSize?: number;
+  length?: number;
+  restored?: true;
+};
+const hintSlot = "penvoryn-upload-slices-v1";
+const hintLimit = 512 * 1024;
+const hintScope = (s: LocalState) =>
+  hashText([s.device, s.id, s.generation].join("/"));
 export class DraftSlices {
   private scope = "";
   private items = new Map<string, Draft>();
   private sent = new Set<string>();
+  private savedCount = 0;
+  // One replaceable, vault-local hint. Do not persist ownership: a hint
+  // can locate bytes for re-verification, never authorize their removal.
+  checkpoint(app: Storage, s: LocalState) {
+    if (
+      !s.upload ||
+      this.scope !== s.id + "/" + s.generation ||
+      this.items.size === this.savedCount
+    )
+      return;
+    const rows: string[] = [];
+    let remaining = hintLimit - 256;
+    for (const [k, { content, uncertainSize, length }] of this.items) {
+      if (!length || uncertainSize !== undefined || content.parts.length !== 1)
+        continue;
+      const line = JSON.stringify([k, ...content.parts[0]!, length]);
+      remaining -= line.length + 1;
+      if (remaining < 0) break;
+      rows.push(line);
+    }
+    if (!rows.length) return;
+    const text = "[" + rows.join(",") + "]";
+    const scope = hintScope(s);
+    app.saveLocalStorage(hintSlot, [scope, hashText(scope + text), text]);
+    this.savedCount = this.items.size;
+  }
+  forget(app: Storage) {
+    this.clear();
+    app.saveLocalStorage(hintSlot, null);
+  }
+  restore(app: Storage, s: LocalState) {
+    if (!s.upload || s.mode !== "oneway" || !s.ready || s.review || s.returning)
+      return;
+    const saved: unknown = app.loadLocalStorage(hintSlot);
+    if (!isList(saved) || saved.length !== 3) return;
+    const [scope, checksum, text] = saved;
+    if (
+      scope !== hintScope(s) ||
+      typeof text !== "string" ||
+      text.length > hintLimit ||
+      checksum !== hashText(scope + text)
+    )
+      return;
+    const rows: unknown = JSON.parse(text);
+    if (!isList(rows) || rows.length > 8192) return;
+    const hints = new Map<string, Draft>();
+    for (const row of rows) {
+      if (!isList(row) || row.length !== 5) return;
+      const [key, id, offset, size, length] = row;
+      if (
+        typeof key !== "string" ||
+        !/^(note|file)\/[a-f0-9]{64}$/.test(key) ||
+        !isHash(id) ||
+        !uint(offset) ||
+        !uint(size) ||
+        !size ||
+        size > small ||
+        !uint(length) ||
+        offset + size > length ||
+        length > MAX ||
+        hints.has(key)
+      )
+        return;
+      hints.set(key, {
+        content: { hash: key.slice(5), size, parts: [[id, offset, size]] },
+        length,
+        restored: true,
+      });
+    }
+    this.scope = s.id + "/" + s.generation;
+    this.items = hints;
+    this.savedCount = hints.size;
+  }
   abandoned() {
     return [...this.sent];
   }
@@ -200,6 +284,7 @@ export class DraftSlices {
     return this.items;
   }
   clear() {
+    this.savedCount = 0;
     this.items = new Map();
     this.sent.clear();
   }
@@ -215,6 +300,7 @@ export async function uploadFiles(
   receipt?: ReadonlyMap<string, { content: Content | null }>,
   guard?: ReturnType<typeof replacementGuard>,
   owner?: DraftSlices,
+  session?: import("./upload").UploadSession,
 ) {
   const out = new Map<string, Content>();
   const elapsed =
@@ -247,6 +333,7 @@ export async function uploadFiles(
       report("核对上传内容");
       await compute(file);
       await verifyAll(store, out.get(file.path)!, batch);
+      session?.verified(file.size);
     }
     return out;
   }
@@ -292,10 +379,13 @@ export async function uploadFiles(
     if (f.size <= small && !reusable.has(k)) {
       const hint = drafts?.get(k);
       if (!hint || hint.content.parts.some(([id]) => retired.has(id))) continue;
-      if (hint.uncertainSize !== undefined) {
+      if (hint.restored || hint.uncertainSize !== undefined) {
         const id = hint.content.parts[0]![0];
         if (!probes.has(id))
-          probes.set(id, await store.hasObject(id, hint.uncertainSize));
+          probes.set(
+            id,
+            await store.hasObject(id, hint.uncertainSize ?? hint.length),
+          );
         if (!probes.get(id)) {
           drafts?.delete(k);
           continue;
@@ -305,23 +395,15 @@ export async function uploadFiles(
     }
   }
   const reuseBatch = new ReadBatch(reusable.values());
-  let quota = await store.available(),
-    spent = 0;
   async function send(bytes: ArrayBuffer, uncertain?: (id: string) => void) {
     report("核验数据块");
     const id = await digest(bytes);
     ensure(!retired.has(id));
     if (checked.has(id)) return id;
-    if (spent >= 64 * 1024 ** 2) {
-      quota = await store.available();
-      spent = 0;
-    }
-    ensure(
-      Number.isSafeInteger(quota) && quota - spent >= bytes.byteLength,
-      "云端可用空间不足或无法确认。",
-    );
     try {
-      await putChecked(store, "objects", bytes);
+      await putChecked(store, "objects", bytes, () =>
+        session?.stored(bytes.byteLength),
+      );
       if (store.fence?.created(id)) owner?.written(id);
     } catch (error) {
       // Only the missing response to a write can leave a new hint. Never
@@ -330,7 +412,7 @@ export async function uploadFiles(
       throw error;
     }
     checked.add(id);
-    spent += bytes.byteLength;
+    session?.verified(bytes.byteLength);
     return id;
   }
 
@@ -368,6 +450,7 @@ export async function uploadFiles(
       offset = 0;
     let slices: Content[] = [];
     const locate = (id: string, pos = 0, uncertainSize?: number) => {
+      const length = pos + offset;
       for (const item of slices) {
         item.parts.push([id, pos, item.size]);
         // A single-file upload may be retried as part of a larger batch.
@@ -375,6 +458,7 @@ export async function uploadFiles(
         if (drafts && drafts.size < 8192)
           drafts.set((isNote ? "note/" : "file/") + item.hash, {
             content: item,
+            length,
             uncertainSize,
           });
         pos += item.size;
@@ -405,6 +489,7 @@ export async function uploadFiles(
         if (guard?.elapsed.size) guard.track(next);
         locate(next);
       }
+      session?.packed();
       slices = [];
       offset = 0;
       pack = undefined;
@@ -425,6 +510,7 @@ export async function uploadFiles(
         ensure(known.size === file.size);
         await compute(file);
         await verifyAll(store, known, reuseBatch);
+        session?.verified(known.size);
         c.hash = known.hash;
         c.parts = known.parts;
       } else if (file.size <= small || (known && packed(known))) {
@@ -442,6 +528,7 @@ export async function uploadFiles(
         if (existing) {
           ensure(existing.size === file.size);
           await verifyAll(store, existing, reuseBatch);
+          session?.verified(existing.size);
           c.parts = existing.parts;
         } else if (data) {
           if (offset + file.size > MAX) await flush();
@@ -455,7 +542,10 @@ export async function uploadFiles(
         c.hash = await compute(file, async (b) => {
           const id = await digest(b);
           if (whole.has(id)) {
-            if (!checked.has(id)) await verified(store, "objects", id);
+            if (!checked.has(id)) {
+              await verified(store, "objects", id);
+              session?.verified(b.byteLength);
+            }
             checked.add(id);
           } else if (retired.has(id)) {
             await guard?.retiring(id);

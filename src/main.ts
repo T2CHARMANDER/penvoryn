@@ -13,7 +13,7 @@ import {
 } from "obsidian";
 import { brand, checkExclusive } from "./identity";
 import { Controller, changedPlan, reason, type Display } from "./controller";
-import { Center } from "./ui/center";
+import { Center, type CenterEntry } from "./ui/center";
 import { eligible, automated } from "./state";
 import { Changed } from "./local";
 import { mobileLink, networkScope } from "./mobile-network";
@@ -125,9 +125,7 @@ export default class PenvorynPlugin extends Plugin {
     const label =
       brand +
       " · " +
-      (s && automated(s) ? "自动" : "手动") +
-      action +
-      " · " +
+      (s ? (automated(s) ? "自动" : "手动") + action + " · " : "") +
       status +
       (enabled
         ? s?.mode === "sync"
@@ -176,7 +174,7 @@ export default class PenvorynPlugin extends Plugin {
     if (!this.enabled()) return;
     const c = this.service!;
     if (c.s?.mode === "oneway") {
-      this.center(undefined, true);
+      this.center("directions");
       return;
     }
     this.busy = true;
@@ -206,7 +204,11 @@ export default class PenvorynPlugin extends Plugin {
   // Only a live, approved scope can own an upload request. No dates or
   // unfinished timers survive a close, a scope change or a device switch.
   private uploadScope?: string;
-  private uploadRequest?: { quietUntil: number; wifi?: boolean };
+  private uploadRequest?: {
+    quietUntil: number;
+    wifi?: boolean;
+    retries?: number;
+  };
   private armUpload(edit = false) {
     const s = this.service?.s;
     if (
@@ -274,7 +276,7 @@ export default class PenvorynPlugin extends Plugin {
       !s ||
       !c.loaded ||
       c.loadingError ||
-      this.active ||
+      (this.active && !(s.mode === "oneway" && this.active.canObserve)) ||
       this.busy ||
       c.running ||
       this.timer !== undefined ||
@@ -298,12 +300,12 @@ export default class PenvorynPlugin extends Plugin {
       return;
     this.busy = true;
     try {
+      this.active?.observeUpload();
       if (s.pending || s.inFlight) {
         await checkExclusive(this.app.vault);
         await c.recheck(c.check, true);
         if (!eligible(s)) return;
       }
-      const notesOnly = networkScope(s.network) === "notes";
       // A later edit supersedes a scan, not a durable receipt. Once a commit
       // may have reached the provider, finish verifying it before the next edit.
       let publishing = false;
@@ -313,17 +315,29 @@ export default class PenvorynPlugin extends Plugin {
         publishing ||= !!s.pending;
         if (!publishing && upload !== this.uploadRequest) throw new Changed();
       };
-      const { stats } = await c.run(
+      const { stats, unstable, notesOnly } = await c.run(
         s.mode === "sync" ? "sync" : "upload",
         "automatic",
         valid,
         valid,
       );
       if (s.mode === "oneway" && upload === this.uploadRequest) {
-        this.uploadRequest =
-          notesOnly && stats.deferred
-            ? { quietUntil: 0, wifi: true }
-            : undefined;
+        const retries = upload?.retries ?? 0;
+        if (unstable && retries < 4) {
+          const delay = 10000 * 2 ** retries;
+          this.uploadRequest = {
+            quietUntil: Date.now() + delay,
+            retries: retries + 1,
+          };
+          c.lastIssue += " " + delay / 1000 + " 秒后复查。";
+        } else {
+          if (unstable)
+            c.lastIssue += " 文件仍不稳定，将在下次修改或打开库时复查。";
+          this.uploadRequest =
+            notesOnly && stats.deferred
+              ? { quietUntil: 0, wifi: true }
+              : undefined;
+        }
       }
       this.alert = "";
     } catch (e) {
@@ -346,7 +360,7 @@ export default class PenvorynPlugin extends Plugin {
       this.busy = false;
       this.refresh();
       if (
-        !this.active &&
+        (!this.active || this.active.canObserve) &&
         this.uploadRequest &&
         upload !== this.uploadRequest &&
         !this.uploadRequest.wifi &&
@@ -365,9 +379,15 @@ export default class PenvorynPlugin extends Plugin {
       callback: () => this.center(),
     });
     try {
-      await checkExclusive(this.app.vault);
-      if (this.off) return;
       const service = new Controller(this.app, this.refresh);
+      // Obsidian may create the enabled list only after onload returns.
+      // Unbound vaults have nothing to restore. The center checks the list
+      // before accessing credentials, as do all actual transfer entry points.
+      if (service.s) {
+        await checkExclusive(this.app.vault, "restore");
+        if (this.off) return;
+        service.check();
+      }
       this.service = service;
       await service.init();
     } catch (e) {
@@ -386,7 +406,7 @@ export default class PenvorynPlugin extends Plugin {
             i
               .setTitle(brand + "：版本历史")
               .setIcon("history")
-              .onClick(() => this.center(file.path)),
+              .onClick(() => this.center({ history: file.path })),
           );
       }),
     );
@@ -447,11 +467,15 @@ export default class PenvorynPlugin extends Plugin {
         }),
       );
       const wake = () => {
-        c.fingerprints.invalidate();
         this.refresh();
         if (!window.document.hidden && navigator.onLine) this.wakeSoon(1500);
       };
-      this.registerDomEvent(window.document, "visibilitychange", wake);
+      this.registerDomEvent(window.document, "visibilitychange", () => {
+        // File events can be missed while suspended. A change of transport
+        // alone says nothing about local file validity.
+        c.fingerprints.invalidate();
+        wake();
+      });
       this.registerDomEvent(window, "online", wake);
       this.registerDomEvent(window, "offline", wake);
       const link = mobileLink();
@@ -502,7 +526,7 @@ export default class PenvorynPlugin extends Plugin {
         this.wakeSoon(0);
     }
   }
-  center(path?: string, choose = false) {
+  center(entry?: CenterEntry) {
     if (this.off || this.active) return;
     if (!this.service) {
       new Notice(this.problem || "正在初始化，请稍后再试。");
@@ -517,9 +541,13 @@ export default class PenvorynPlugin extends Plugin {
         this.refresh();
         if (!this.busy && !this.service?.running) this.wakeSoon(2000);
       },
-      path,
-      choose,
+      entry,
       this.busy || this.service.running,
+      () => {
+        if (this.busy || this.off || this.service?.s?.mode !== "oneway") return;
+        this.armUpload();
+        if (this.uploadRequest && this.timer === undefined) this.wakeSoon(2000);
+      },
     );
     this.refresh();
     this.active.open();
